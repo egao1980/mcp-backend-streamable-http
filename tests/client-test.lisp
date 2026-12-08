@@ -168,7 +168,7 @@ method id) messages (hash tables / strings); a POST without one (a client's
 answer) gets 202."
   (lambda (env)
     (let* ((msg (rpc-protocol:decode-message
-                 (mcp-backend-streamable-http::slurp-env-body env)))
+                 (http-server-protocol:request-body-text env)))
            (method (gethash "method" msg)))
       (if (null method)
           '(202 () (""))

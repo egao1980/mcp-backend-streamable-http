@@ -78,32 +78,6 @@ server, not a streamable HTTP one."))
 (defun %octets-to-string (octets)
   (babel:octets-to-string octets :encoding :utf-8))
 
-(defun %slurp-stream (stream)
-  (if (and (open-stream-p stream)
-           (ignore-errors
-             (let ((et (stream-element-type stream)))
-               (and et (subtypep et 'character)))))
-      (with-output-to-string (out)
-        (loop for c = (read-char stream nil :eof)
-              until (eq c :eof)
-              do (write-char c out)))
-      (let ((bytes (make-array 0 :element-type '(unsigned-byte 8)
-                                  :adjustable t :fill-pointer 0)))
-        (loop for b = (read-byte stream nil :eof)
-              until (eq b :eof)
-              do (vector-push-extend b bytes))
-        (%octets-to-string bytes))))
-
-(defun slurp-env-body (env)
-  (let ((raw (getf env :raw-body)))
-    (cond
-      ((null raw) "")
-      ((stringp raw) raw)
-      ((and (vectorp raw) (not (stringp raw)))
-       (%octets-to-string raw))
-      ((streamp raw) (%slurp-stream raw))
-      (t (princ-to-string raw)))))
-
 (defun %origin-host (origin)
   (when (and origin (stringp origin) (plusp (length origin)))
     (let* ((after (or (search "://" origin) -3))
@@ -165,7 +139,9 @@ server, not a streamable HTTP one."))
    GET is 405. Origin is validated (403). Header/body mismatch → -32020 / 400.
    JSON-RPC notifications (no id) → 202 empty body. Server notifications sent while a
    request is handled (progress, log) precede the response as SSE message events; with
-   a plain JSON response they are dropped."
+   a plain JSON response they are dropped. Request bodies:
+   HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT (limit *MAX-REQUEST-BODY-BYTES*); a body
+   error answers its status (413, 400, 415)."
   (lambda (env)
     (block app
       (when (and path (not (string= (or (getf env :path-info) "/") path)))
@@ -177,7 +153,10 @@ server, not a streamable HTTP one."))
       (unless (%origin-allowed-p env allowed-origins)
         (return-from app
           '(403 (:content-type "text/plain") ("forbidden origin"))))
-      (let* ((body (slurp-env-body env))
+      (let* ((body (handler-case (http-server-protocol:request-body-text env)
+                     (http-server-protocol:request-body-error (c)
+                       (return-from app
+                         (http-server-protocol:request-body-error-response c)))))
              (msg (rpc-protocol:decode-message body))
              (method (gethash "method" msg))
              (params (or (gethash "params" msg) (mcp-protocol:json-object)))

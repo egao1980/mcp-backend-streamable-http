@@ -217,3 +217,18 @@
                                  :headers (%call-headers "application/json")))))
     (ok (= 1 (length (third res))))
     (ok (= 5 (gethash "id" (rpc-protocol:decode-message (first (third res))))))))
+
+(deftest clack-body-limits
+  ;; #8: the body goes through http-server-protocol's reader.
+  (let ((app (mcp-backend-streamable-http:make-mcp-app
+              (make-instance 'mcp-protocol:mcp-server :name "limits" :version "0.1.0"))))
+    (let ((http-server-protocol:*max-request-body-bytes* 16))
+      (ok (eql 413 (first (funcall app (list :request-method :post :path-info "/"
+                                             :raw-body (%discover-body)
+                                             :headers (%headers)))))
+          "over the limit: 413"))
+    (ok (eql 400 (first (funcall app (list :request-method :post :path-info "/"
+                                           :raw-body (coerce #(123 255 125)
+                                                             '(vector (unsigned-byte 8)))
+                                           :headers (%headers)))))
+        "bad UTF-8: 400")))

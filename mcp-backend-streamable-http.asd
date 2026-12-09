@@ -1,7 +1,7 @@
 (defsystem "mcp-backend-streamable-http"
   :version "0.4.1"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / optional SSE): caller headers, the server's SSE notifications and requests routed to the client, legacy HTTP+SSE servers reported as MCP-TRANSPORT-UNSUPPORTED"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "mcp-protocol" "0.4.1")
                "rpc-backend-http" "rpc-protocol-json"

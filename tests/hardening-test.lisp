@@ -1,0 +1,224 @@
+(in-package #:mcp-backend-streamable-http/tests)
+
+;;; 0.5.0: the Host / Origin guard (#16), JSON-RPC bodies that are not a
+;;; request object (#17), and mcp-protocol 0.8.0 sessions per Mcp-Session-Id
+;;; (#18). The app is called with Clack envs; no socket.
+
+(defun %env (&key (method :post) body host origin session (port 8080)
+               (scheme "http"))
+  (let ((h (make-hash-table :test 'equal)))
+    (setf (gethash "accept" h) "application/json")
+    (when host (setf (gethash "host" h) host))
+    (when origin (setf (gethash "origin" h) origin))
+    (when session (setf (gethash "mcp-session-id" h) session))
+    (list :request-method method :path-info "/" :url-scheme scheme
+          :server-name "127.0.0.1" :server-port port
+          :raw-body (or body (%discover-body)) :headers h)))
+
+(defun %plain-server ()
+  (make-instance 'mcp-protocol:mcp-server :name "hardening" :version "0.1.0"))
+
+(defun %error-code (res)
+  (let ((msg (rpc-protocol:decode-message (first (third res)))))
+    (and (hash-table-p msg)
+         (hash-table-p (gethash "error" msg))
+         (gethash "code" (gethash "error" msg)))))
+
+;;; #16 Host / Origin
+
+(deftest-parametrize host-origin-guard
+    ((host origin port allowed-hosts expected)
+     :ids ("rebinding" "rebinding-host-only" "look-alike-127" "look-alike-localhost"
+           "no-host" "malformed-host" "origin-other-port" "origin-null"
+           "localhost" "loopback-v4" "loopback-v6" "no-origin" "https-origin-443"
+           "caller-host" "caller-host-with-port" "caller-host-wrong-port" "host-wrong-port")
+     ("attacker.example:8080" "http://attacker.example:8080" 8080 nil 403)
+     ("attacker.example:8080" nil 8080 nil 403)
+     ("127.0.0.1" "http://127.0.0.1.attacker.example" 80 nil 403)
+     ("localhost" "http://localhost.attacker.example" 80 nil 403)
+     (nil "http://localhost:8080" 8080 nil 403)
+     ("localhost:80:80" nil 8080 nil 403)
+     ("127.0.0.1:8080" "http://127.0.0.1:9999" 8080 nil 403)
+     ("127.0.0.1:8080" "null" 8080 nil 403)
+     ("localhost:8080" "http://localhost:8080" 8080 nil 200)
+     ("127.0.0.1:8080" "http://127.0.0.1:8080" 8080 nil 200)
+     ("[::1]:8080" "http://[::1]:8080" 8080 nil 200)
+     ("LOCALHOST:8080" nil 8080 nil 200)
+     ("127.0.0.1:443" "https://127.0.0.1" 443 nil 200)
+     ("mcp.example:8080" "http://mcp.example:8080" 8080 '("mcp.example") 200)
+     ("mcp.example" "http://mcp.example" 8080 '("mcp.example:80") 200)
+     ("mcp.example:9000" nil 8080 '("mcp.example") 403)
+     ("localhost:9000" nil 8080 nil 403))
+  (let* ((app (mcp-backend-streamable-http:make-mcp-app (%plain-server)
+                                                         :allowed-hosts allowed-hosts))
+         (res (funcall app (%env :host host :origin origin :port port
+                                 :scheme (if (eql port 443) "https" "http")))))
+    (ok (eql expected (first res)) (format nil "~a / ~a -> ~a" host origin (first res)))))
+
+(deftest allowed-origins-still-check-host
+  (let ((app (mcp-backend-streamable-http:make-mcp-app
+              (%plain-server) :allowed-origins '("https://app.example"))))
+    (ok (eql 200 (first (funcall app (%env :host "localhost:8080"
+                                           :origin "https://app.example")))))
+    (ok (eql 403 (first (funcall app (%env :host "evil.example:8080"
+                                           :origin "https://app.example")))))
+    (ok (eql 403 (first (funcall app (%env :host "localhost:8080"
+                                           :origin "https://app.example.evil")))))))
+
+(deftest any-host-keeps-origin-same-as-host
+  (let ((app (mcp-backend-streamable-http:make-mcp-app (%plain-server) :allowed-hosts :any)))
+    (ok (eql 200 (first (funcall app (%env :host "proxy.example:8080")))))
+    (ok (eql 200 (first (funcall app (%env :host "proxy.example:8080"
+                                           :origin "http://proxy.example:8080")))))
+    (ok (eql 403 (first (funcall app (%env :host "proxy.example:8080"
+                                           :origin "http://evil.example:8080")))))))
+
+;;; #17 bodies that are not a request object
+
+(deftest-parametrize malformed-bodies
+    ((body code)
+     :ids ("truncated" "scalar" "empty-batch" "batch" "string" "method-number"
+           "id-object" "params-array")
+     ("{\"jsonrpc\"" rpc-protocol:+parse-error+)
+     ("42" rpc-protocol:+invalid-request+)
+     ("[]" rpc-protocol:+invalid-request+)
+     ("[{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1},{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":2}]"
+      rpc-protocol:+invalid-request+)
+     ("\"ping\"" rpc-protocol:+invalid-request+)
+     ("{\"jsonrpc\":\"2.0\",\"method\":42,\"id\":1}" rpc-protocol:+invalid-request+)
+     ("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":{}}" rpc-protocol:+invalid-request+)
+     ("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":[1],\"id\":1}"
+      rpc-protocol:+invalid-request+))
+  (let* ((app (mcp-backend-streamable-http:make-mcp-app (%plain-server)))
+         (res (handler-case (funcall app (%env :host "127.0.0.1:8080" :body body))
+                (error (c) (list :escaped (princ-to-string c))))))
+    (ok (and (integerp (first res)) (< (first res) 500))
+        (format nil "answered below 500, got ~s" (first res)))
+    (ok (eql code (and (integerp (first res)) (%error-code res))))))
+
+(deftest internal-errors-hide-their-text
+  (let* ((server (%plain-server))
+         (app (mcp-backend-streamable-http:make-mcp-app server)))
+    (mcp-protocol:register-resource
+     server
+     (mcp-protocol:make-mcp-resource
+      "memo://boom" :name "boom"
+      :handler (lambda (uri) (declare (ignore uri))
+                 (error "secret /etc/passwd detail"))))
+    (let ((res (handler-case
+                   (funcall app (%env :host "127.0.0.1:8080"
+                                      :body (rpc-protocol:encode-request
+                                             "resources/read"
+                                             (mcp-protocol:json-object "uri" "memo://boom")
+                                             :id 3)))
+                 (error (c) (list :escaped (princ-to-string c))))))
+      (ok (eql 200 (first res)) (format nil "got ~s" (first res)))
+      (ok (eql rpc-protocol:+internal-error+ (and (integerp (first res)) (%error-code res))))
+      (ok (not (search "passwd" (format nil "~a" (third res))))))))
+
+;;; #18 sessions
+
+(defun %initialize-body (id)
+  (rpc-protocol:encode-request
+   "initialize"
+   (mcp-protocol:json-object "protocolVersion" "2025-11-25"
+                             "capabilities" (mcp-protocol:json-object)
+                             "clientInfo" (mcp-protocol:json-object "name" "t" "version" "0"))
+   :id id))
+
+(defun %counter-ids ()
+  (let ((n 0)) (lambda () (format nil "s-~d" (incf n)))))
+
+(defun %session-app (server &rest keys)
+  (apply #'mcp-backend-streamable-http:make-mcp-app server
+         :session-id-function (%counter-ids) keys))
+
+(defun %open-session (app)
+  (let ((res (funcall app (%env :host "127.0.0.1:8080" :body (%initialize-body 1)))))
+    (getf (second res) :mcp-session-id)))
+
+(defun %post (app session method params &optional (id 7))
+  (funcall app (%env :host "127.0.0.1:8080" :session session
+                     :body (rpc-protocol:encode-request method params :id id))))
+
+(defun %memo-server ()
+  (let ((server (%plain-server)))
+    (mcp-protocol:register-resource
+     server (mcp-protocol:make-mcp-resource "memo://a" :name "a" :handler (lambda (uri) uri)))
+    server))
+
+(deftest initialize-issues-a-session-id
+  (let* ((app (%session-app (%plain-server)))
+         (res (funcall app (%env :host "127.0.0.1:8080" :body (%initialize-body 1)))))
+    (ok (eql 200 (first res)))
+    (ok (equal "s-1" (getf (second res) :mcp-session-id)))))
+
+(deftest sessions-are-separate
+  (let* ((server (%memo-server))
+         (app (%session-app server))
+         (a (%open-session app))
+         (b (%open-session app)))
+    (ok (and a b (not (equal a b))))
+    (ok (eql 200 (first (%post app a "resources/subscribe"
+                               (mcp-protocol:json-object "uri" "memo://a")))))
+    (ok (eql 200 (first (%post app a "logging/setLevel"
+                               (mcp-protocol:json-object "level" "error")))))
+    (ok (equal '("memo://a") (mcp-protocol:mcp-server-resource-subscriptions server a)))
+    (ok (null (mcp-protocol:mcp-server-resource-subscriptions server b)))
+    (ok (null (mcp-protocol:mcp-server-resource-subscriptions server nil))
+        "the default session is untouched")
+    (ok (not (let ((mcp-protocol:*mcp-session* a))
+               (mcp-protocol:log-level-enabled-p server "info"))))
+    (ok (let ((mcp-protocol:*mcp-session* b))
+          (mcp-protocol:log-level-enabled-p server "info")))))
+
+(deftest requests-without-a-session-share-nothing
+  (let* ((server (%memo-server))
+         (app (%session-app server)))
+    (ok (eql 200 (first (%post app nil "logging/setLevel"
+                               (mcp-protocol:json-object "level" "error")))))
+    (ok (eql 200 (first (%post app nil "resources/subscribe"
+                               (mcp-protocol:json-object "uri" "memo://a")))))
+    (ok (let ((mcp-protocol:*mcp-session* nil))
+          (mcp-protocol:log-level-enabled-p server "info"))
+        "one client's setLevel does not reach the others")
+    (ok (null (mcp-protocol:mcp-server-resource-subscriptions server nil)))))
+
+(deftest delete-ends-the-session
+  (let* ((server (%memo-server))
+         (app (%session-app server))
+         (a (%open-session app)))
+    (%post app a "resources/subscribe" (mcp-protocol:json-object "uri" "memo://a"))
+    (ok (mcp-protocol:mcp-server-resource-subscriptions server a))
+    (ok (eql 204 (first (funcall app (%env :method :delete :host "127.0.0.1:8080"
+                                           :session a)))))
+    (ok (null (mcp-protocol:mcp-server-resource-subscriptions server a)))
+    (ok (eql 404 (first (%post app a "ping" (mcp-protocol:json-object))))
+        "a request on an ended session is 404")
+    (ok (eql 404 (first (funcall app (%env :method :delete :host "127.0.0.1:8080"
+                                           :session a)))))
+    (ok (eql 400 (first (funcall app (%env :method :delete :host "127.0.0.1:8080")))))
+    (ok (eql 403 (first (funcall app (%env :method :delete :host "evil.example:8080"
+                                           :session a))))
+        "DELETE passes the Host guard too")))
+
+(deftest unknown-session-is-404
+  (let ((app (%session-app (%plain-server))))
+    (ok (eql 404 (first (%post app "nope" "ping" (mcp-protocol:json-object)))))))
+
+(deftest idle-sessions-expire
+  (let* ((server (%memo-server))
+         (app (%session-app server :session-timeout 0.05))
+         (a (%open-session app)))
+    (%post app a "resources/subscribe" (mcp-protocol:json-object "uri" "memo://a"))
+    (ok (mcp-protocol:mcp-server-resource-subscriptions server a))
+    (sleep 0.15)
+    (ok (eql 404 (first (%post app a "ping" (mcp-protocol:json-object)))))
+    (ok (null (mcp-protocol:mcp-server-resource-subscriptions server a)))))
+
+(deftest no-id-function-means-stateless
+  (let* ((app (mcp-backend-streamable-http:make-mcp-app (%plain-server)
+                                                         :session-id-function (constantly nil)))
+         (res (funcall app (%env :host "127.0.0.1:8080" :body (%initialize-body 1)))))
+    (ok (eql 200 (first res)))
+    (ok (null (getf (second res) :mcp-session-id)))))

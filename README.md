@@ -1,6 +1,6 @@
 # mcp-backend-streamable-http
 
-Streamable HTTP backend for [`mcp-protocol`](https://github.com/egao1980/mcp-protocol). POST JSON-RPC; `Accept: text/event-stream` wraps the JSON body as an SSE `message` event. GET is 405.
+Streamable HTTP backend for [`mcp-protocol`](https://github.com/egao1980/mcp-protocol). POST JSON-RPC; `Accept: text/event-stream` wraps the JSON body as an SSE `message` event. DELETE ends a session. GET is 405.
 
 Client POSTs send `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`.
 `Mcp-Name` is the tool/prompt name or resource URI for `tools/call` /
@@ -10,7 +10,8 @@ are echoed on later requests. Dual-era: modern `2026-07-28` and legacy
 
 Server MUST-gaps:
 
-- `Origin` present and not allowed → **403**. `:allowed-origins` on `make-mcp-app`; default matches `Host`.
+- `Host` not one of the server's names, or `Origin` not one of them → **403** (0.5.0, below).
+- A body that is not a JSON-RPC request object → **400** with `-32700` (not JSON) or `-32600` (batch, scalar, non-string `method`, bad `id` or `params`). Batches are not taken. Any other server fault → `-32603` "internal error", its text kept on the server.
 - Header/body mismatch → JSON-RPC **`-32020` HeaderMismatch**, HTTP **400**.
 - Notification POST (no JSON-RPC `id`) → **202** empty body.
 - Server notifications sent while a request runs (`send-progress`, `mcp-log`) come before the response as SSE `message` events when the client accepts `text/event-stream`. With a JSON response they are dropped. There is no GET stream, so notifications outside a request (resource updates) are not delivered over HTTP.
@@ -44,6 +45,17 @@ Server MUST-gaps:
                               :probe t)
   (mcp-backend-streamable-http:mcp-transport-unsupported (c)
     (format t "~a~%" c)))
+```
+
+## Server: Host, Origin, sessions (0.5.0)
+
+- **Host / Origin (DNS rebinding).** The `Host` header must be `localhost`, `127.0.0.1` or `[::1]` at the bound port, or a name in `:allowed-hosts` (`"name"` = at the bound port, `"name:port"` exact). Names and ports compare exactly, no prefixes. A missing or malformed `Host` is refused. An `Origin`, when sent, must name an allowed host too; `:allowed-origins` replaces that rule with an exact list. `:allowed-hosts :any` drops the Host check (a proxy checks it); `Origin` must then match `Host`.
+- **Sessions** (mcp-protocol 0.8.0). A successful `initialize` answers `Mcp-Session-Id`; requests that carry it run in that session (`mcp-protocol:*mcp-session*`): subscriptions, log level, protocol version. Unknown or expired id → **404**. `DELETE` with the id → **204**, state dropped. Idle for `:session-timeout` seconds (3600; NIL = never) → dropped. A request without an id runs in a session of its own, so clients never share state. Ids come from `:session-id-function`; the default draws from secrets-protocol's CSPRNG and returns NIL (stateless server) when no secrets backend is installed. Capped by the server's `:max-sessions`.
+- `mcp-serve` / `backend-mcp-serve` take `:allowed-hosts :allowed-origins :session-id-function :session-timeout`, like `make-mcp-app`.
+
+```lisp
+(mcp-protocol:mcp-serve server :host "0.0.0.0" :port 8080
+                               :allowed-hosts '("mcp.internal.example"))
 ```
 
 ## License

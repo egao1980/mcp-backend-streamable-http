@@ -26,6 +26,17 @@
          (slash (position #\/ s :start (+ start 3))))
     (if slash (subseq s slash (or (position #\? s :start slash) (length s))) "/")))
 
+(defun %url-authority (url)
+  (let* ((s (princ-to-string url))
+         (start (+ 3 (search "://" s)))
+         (end (or (position #\/ s :start start) (length s))))
+    (subseq s start end)))
+
+(defun %busy-app ()
+  "The busy server at /mcp, reachable as mcp.test (0.5.0 Host guard)."
+  (mcp-backend-streamable-http:make-mcp-app (%busy-server) :path "/mcp"
+                                                           :allowed-hosts '("mcp.test")))
+
 (defmethod http-protocol:send ((backend loopback-http-backend) client request &key)
   (declare (ignore client))
   (let* ((headers (%header-alist (http-protocol:http-request-headers request)))
@@ -46,7 +57,12 @@
         (funcall (loopback-app backend)
                  (list :request-method (http-protocol:http-request-method request)
                        :path-info path :server-name "mcp.test" :server-port 80
-                       :headers table :raw-body body))
+                       :headers (progn
+                                  ;; 0.5.0: the Host a client puts on the wire
+                                  (unless (gethash "host" table)
+                                    (setf (gethash "host" table) (%url-authority (http-protocol:http-request-url request))))
+                                  table)
+                       :raw-body body))
       (let ((h (make-hash-table :test 'equal)))
         (loop for (k v) on plist by #'cddr do (setf (gethash (string-downcase (string k)) h) v))
         (make-instance 'http-protocol:http-response
@@ -94,7 +110,7 @@
 ;;; headers
 
 (deftest headers-reach-the-server-on-every-request
-  (with-loopback (backend (mcp-backend-streamable-http:make-mcp-app (%busy-server) :path "/mcp"))
+  (with-loopback (backend (%busy-app))
     (let ((client (%connect :headers '(("Authorization" . "Bearer s3cret")
                                        ("X-Trace" . "abc")
                                        ("Mcp-Method" . "evil")
@@ -115,7 +131,7 @@
 (deftest headers-from-a-hash-table
   (let ((h (make-hash-table :test 'equal)))
     (setf (gethash "Authorization" h) "Bearer t")
-    (with-loopback (backend (mcp-backend-streamable-http:make-mcp-app (%busy-server) :path "/mcp"))
+    (with-loopback (backend (%busy-app))
       (let ((client (%connect :headers h)))
         (mcp-protocol:mcp-initialize client)
         (ok (equal "Bearer t" (%request-header (first (loopback-requests backend)) "authorization")))
@@ -134,7 +150,7 @@
 ;;; server notifications
 
 (deftest sse-notifications-reach-the-client-in-order
-  (with-loopback (backend (mcp-backend-streamable-http:make-mcp-app (%busy-server) :path "/mcp"))
+  (with-loopback (backend (%busy-app))
     (declare (ignorable backend))
     (let* ((seen '()) (logs '()) (progress '()) (changed 0)
            (client (%connect
@@ -210,7 +226,9 @@ answer) gets 202."
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%busy-server)))
          (res (funcall app (list :request-method :post :path-info "/"
                                  :raw-body (rpc-protocol:encode-response (%obj) :id "s1")
-                                 :headers (make-hash-table :test 'equal)))))
+                                 :headers (let ((h (make-hash-table :test 'equal)))
+                                            (setf (gethash "host" h) "localhost")
+                                            h)))))
     (ok (eql 202 (first res)))))
 
 ;;; legacy HTTP+SSE
@@ -265,7 +283,7 @@ data: /messages?session=1
 
 (deftest a-405-after-the-session-started-is-an-rpc-error
   (let ((established nil))
-    (with-loopback (backend (let ((app (mcp-backend-streamable-http:make-mcp-app (%busy-server) :path "/mcp")))
+    (with-loopback (backend (let ((app (%busy-app)))
                               (lambda (env)
                                 (if established
                                     '(405 (:content-type "text/plain") ("no"))
@@ -281,7 +299,7 @@ data: /messages?session=1
 ;;; timeouts
 
 (deftest call-tool-timeout-reaches-http-post
-  (with-loopback (backend (mcp-backend-streamable-http:make-mcp-app (%busy-server) :path "/mcp"))
+  (with-loopback (backend (%busy-app))
     (let ((client (%connect)))
       (mcp-protocol:mcp-initialize client)
       (mcp-protocol:call-tool client "busy" nil :timeout 7)

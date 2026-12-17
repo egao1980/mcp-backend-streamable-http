@@ -10,8 +10,8 @@ are echoed on later requests. Dual-era: modern `2026-07-28` and legacy
 
 Server MUST-gaps:
 
-- `Host` not one of the server's names, or `Origin` not one of them → **403** (0.5.0, below).
-- A body that is not a JSON-RPC request object → **400** with `-32700` (not JSON) or `-32600` (batch, scalar, non-string `method`, bad `id` or `params`). Batches are not taken. Any other server fault → `-32603` "internal error", its text kept on the server.
+- `Host` not one of the server's names, or `Origin` not one of them → **403** (0.5.0, below; since 0.5.1 the guard is `middleware-cors:wrap-origin-guard`).
+- A body that is not a JSON-RPC 2.0 request object → **400** with `-32700` (not JSON) or `-32600` (batch, scalar, `jsonrpc` not `"2.0"`, non-string `method`, bad `id` or `params`); the checks are `rpc-protocol-json:classify-request` (0.5.1). Batches are not taken. Any other server fault → `-32603` "internal error", its text kept on the server (`rpc-protocol-json:encode-condition-response`). Client side: a reply of any other shape signals `rpc-error` (`rpc-protocol-json:response-result`).
 - Header/body mismatch → JSON-RPC **`-32020` HeaderMismatch**, HTTP **400**.
 - Notification POST (no JSON-RPC `id`) → **202** empty body.
 - Server notifications sent while a request runs (`send-progress`, `mcp-log`) come before the response as SSE `message` events when the client accepts `text/event-stream`. With a JSON response they are dropped. There is no GET stream, so notifications outside a request (resource updates) are not delivered over HTTP.

@@ -1,12 +1,16 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.5.0"
+  :version "0.5.1"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / optional SSE): caller headers, the server's SSE notifications and requests routed to the client, legacy HTTP+SSE servers reported as MCP-TRANSPORT-UNSUPPORTED"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "mcp-protocol" "0.8.0")
                "concurrency-protocol"
                "secrets-protocol"
-               "rpc-backend-http" "rpc-protocol-json"
+               "rpc-backend-http"
+               ;; 0.5.1 (#20): the shared request checks and reply reading.
+               (:version "rpc-protocol-json" "0.2.0")
+               ;; 0.5.1 (#20): the shared Host / Origin guard.
+               (:version "middleware-cors" "0.4.0")
                "sse-protocol" "http-protocol" (:version "http-server-protocol" "0.8.0") "babel")
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
@@ -16,7 +20,7 @@
   :in-order-to ((test-op (test-op "mcp-backend-streamable-http/tests"))))
 
 (defsystem "mcp-backend-streamable-http/tests"
-  :depends-on ("mcp-backend-streamable-http" "rpc-protocol-json" "rove")
+  :depends-on ("mcp-backend-streamable-http" "rpc-protocol-json" "middleware-cors" "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -24,7 +28,9 @@
                ;; 0.4.0
                (:file "client-test")
                ;; 0.5.0
-               (:file "hardening-test"))
+               (:file "hardening-test")
+               ;; 0.5.1
+               (:file "shared-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

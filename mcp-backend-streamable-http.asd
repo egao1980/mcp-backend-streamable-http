@@ -1,9 +1,11 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.4.1"
+  :version "0.5.0"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / optional SSE): caller headers, the server's SSE notifications and requests routed to the client, legacy HTTP+SSE servers reported as MCP-TRANSPORT-UNSUPPORTED"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "mcp-protocol" "0.4.1")
+  :depends-on ((:version "mcp-protocol" "0.8.0")
+               "concurrency-protocol"
+               "secrets-protocol"
                "rpc-backend-http" "rpc-protocol-json"
                "sse-protocol" "http-protocol" (:version "http-server-protocol" "0.8.0") "babel")
   :properties (:cl-repo (:ci (:with ("dissect"))))
@@ -20,7 +22,9 @@
   :components ((:file "package")
                (:file "backend-test")
                ;; 0.4.0
-               (:file "client-test"))
+               (:file "client-test")
+               ;; 0.5.0
+               (:file "hardening-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

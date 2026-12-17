@@ -78,33 +78,217 @@ server, not a streamable HTTP one."))
 (defun %octets-to-string (octets)
   (babel:octets-to-string octets :encoding :utf-8))
 
-(defun %origin-host (origin)
-  (when (and origin (stringp origin) (plusp (length origin)))
-    (let* ((after (or (search "://" origin) -3))
-           (rest (subseq origin (+ after 3)))
-           (slash (or (position #\/ rest) (length rest)))
-           (hostport (subseq rest 0 slash)))
-      (string-downcase hostport))))
+;;; 0.5.0 (#16): the Host / Origin guard against DNS rebinding.
+;;;
+;;; A request passes when its Host header names the server and its Origin,
+;;; when there is one, does too. Names: "localhost", "127.0.0.1" and "[::1]",
+;;; plus the caller's :ALLOWED-HOSTS ("name" or "name:port"). An entry
+;;; without a port matches the port the server is bound to (the env's
+;;; :SERVER-PORT; any port when the env has none). A Host without a port
+;;; means the scheme's default. Names and ports compare exactly (no
+;;; prefixes), case-insensitively. A missing or malformed Host is refused.
+;;; :ALLOWED-HOSTS :ANY turns the Host check off (a proxy in front checks
+;;; it); an Origin must then name the request's Host.
+;;; :ALLOWED-ORIGINS, when given, replaces the Origin rule: the Origin must be
+;;; one of them (STRING-EQUAL). No Origin (not a browser) passes the Origin
+;;; rule. A refusal answers 403.
 
-(defun %request-host (env)
-  (let ((host (or (%header env "host") (getf env :server-name))))
-    (when (and host (stringp host) (plusp (length host)))
-      (string-downcase host))))
+(defparameter *loopback-hosts* '("localhost" "127.0.0.1" "[::1]")
+  "Host names every app accepts.")
 
-(defun %origin-allowed-p (env allowed-origins)
-  "Missing Origin is OK (non-browser). Present Origin MUST match allowlist or Host."
-  (let ((origin (%header env "origin")))
-    (cond
-      ((or (null origin) (and (stringp origin) (zerop (length origin)))) t)
-      (allowed-origins
-       (member origin allowed-origins :test #'string-equal))
-      (t
-       (let ((oh (%origin-host origin))
-             (hh (%request-host env)))
-         (or (null hh)
-             (and oh (or (string-equal oh hh)
-                         (string-equal oh (format nil "localhost:~a" (getf env :server-port)))
-                         (eql (search hh oh) 0)))))))))
+(defun %parse-port (string)
+  (and (<= 1 (length string) 5)
+       (every #'digit-char-p string)
+       (let ((n (parse-integer string)))
+         (and (<= 1 n 65535) n))))
+
+(defun %host-name-char-p (c)
+  (or (char<= #\a c #\z) (char<= #\0 c #\9) (member c '(#\. #\- #\_))))
+
+(defun %split-host-port (string)
+  "\"name[:port]\" or \"[v6][:port]\" → (values NAME PORT-or-NIL), NAME lower-cased;
+NIL when STRING is not one."
+  (when (and (stringp string) (plusp (length string)))
+    (let* ((s (string-downcase string))
+           (bracket (char= (char s 0) #\[))
+           (close (and bracket (position #\] s)))
+           (end (cond (close (1+ close))
+                      (bracket nil)
+                      (t (or (position #\: s) (length s)))))
+           (name (and end (subseq s 0 end)))
+           (rest (and end (subseq s end))))
+      (when (and name
+                 (if bracket
+                     (and (> (length name) 2)
+                          (every (lambda (c) (or (digit-char-p c 16) (member c '(#\: #\.))))
+                                 (subseq name 1 (1- (length name)))))
+                     (and (plusp (length name)) (every #'%host-name-char-p name))))
+        (cond ((zerop (length rest)) (values name nil))
+              ((char= (char rest 0) #\:)
+               (let ((port (%parse-port (subseq rest 1))))
+                 (and port (values name port)))))))))
+
+(defun %scheme-port (scheme)
+  (if (string-equal scheme "https") 443 80))
+
+(defun %host-allowed-p (name port allowed-hosts server-port)
+  "NAME:PORT is a loopback name or one of ALLOWED-HOSTS (see above)."
+  (some (lambda (entry)
+          (multiple-value-bind (entry-name entry-port) (%split-host-port entry)
+            (and entry-name
+                 (string= entry-name name)
+                 (if entry-port
+                     (eql entry-port port)
+                     (or (null server-port) (eql port server-port))))))
+        (append *loopback-hosts* (and (listp allowed-hosts) allowed-hosts))))
+
+(defun %parse-origin (origin)
+  "\"http[s]://host[:port]\" → (values NAME PORT), PORT defaulted by the scheme;
+NIL otherwise (\"null\", a path, another scheme)."
+  (let ((sep (search "://" origin)))
+    (when sep
+      (let ((scheme (subseq origin 0 sep)))
+        (when (member scheme '("http" "https") :test #'string-equal)
+          (multiple-value-bind (name port) (%split-host-port (subseq origin (+ sep 3)))
+            (and name (values name (or port (%scheme-port scheme))))))))))
+
+(defun %request-refusal (env allowed-hosts allowed-origins)
+  "NIL when ENV passes the Host / Origin guard, else the reason (the 403 body)."
+  (let ((server-port (getf env :server-port))
+        (origin (%header env "origin")))
+    (multiple-value-bind (name port) (%split-host-port (%header env "host"))
+      (let ((port (or port (%scheme-port (string (or (getf env :url-scheme) "http"))))))
+        (cond
+          ((null name) "missing or malformed Host")
+          ((and (not (eq allowed-hosts :any))
+                (not (%host-allowed-p name port allowed-hosts server-port)))
+           "forbidden host")
+          ((or (null origin) (equal origin "")) nil)
+          ((not (stringp origin)) "forbidden origin")
+          (allowed-origins
+           (unless (member origin allowed-origins :test #'string-equal)
+             "forbidden origin"))
+          (t
+           (multiple-value-bind (origin-name origin-port) (%parse-origin origin)
+             (unless (and origin-name
+                          (if (eq allowed-hosts :any)
+                              (and (string= origin-name name) (eql origin-port port))
+                              (%host-allowed-p origin-name origin-port allowed-hosts
+                                               (or server-port port))))
+               "forbidden origin"))))))))
+
+;;; 0.5.0 (#17): a body JSON-RPC 2.0 refuses is answered, not signalled.
+
+(defun %json-error (status code message &optional id)
+  (list status
+        '(:content-type "application/json; charset=utf-8")
+        (list (rpc-protocol:encode-error-response code message :id id))))
+
+(defun %classify-message (body)
+  "→ (values MESSAGE NIL) for a request object, or (values NIL RESPONSE): 400 with
+-32700 (not JSON) or -32600 (a batch, which MCP does not take; not an object; a
+method that is not a string; an id that is not a string, an integer or null;
+params that are not an object)."
+  (let ((msg (handler-case (rpc-protocol:decode-message body)
+               ;; any decoder failure is a parse error of the client's body
+               (error ()
+                 (return-from %classify-message
+                   (values nil (%json-error 400 rpc-protocol:+parse-error+ "parse error")))))))
+    (flet ((invalid (message &optional id)
+             (values nil (%json-error 400 rpc-protocol:+invalid-request+ message id))))
+      (cond
+        ((and (vectorp msg) (not (stringp msg)))
+         (invalid "batch requests are not supported"))
+        ((not (hash-table-p msg))
+         (invalid "request must be a JSON object"))
+        (t
+         (multiple-value-bind (id id-p) (gethash "id" msg)
+           (multiple-value-bind (method method-p) (gethash "method" msg)
+             (let ((params (gethash "params" msg)))
+               (cond
+                 ((and id-p (not (typep id '(or string integer (eql :null)))))
+                  (invalid "id must be a string, an integer or null"))
+                 ((and method-p (not (stringp method)))
+                  (invalid "method must be a string" id))
+                 ((not (or (null params) (eq params :null) (hash-table-p params)))
+                  (invalid "params must be an object" id))
+                 (t (values msg nil)))))))))))
+
+;;; 0.5.0 (#18): sessions. A successful initialize gets a new Mcp-Session-Id
+;;; (from :SESSION-ID-FUNCTION) and the request runs with
+;;; MCP-PROTOCOL:*MCP-SESSION* bound to it; so do later requests that carry
+;;; it. An unknown or expired id answers 404, DELETE with the id ends the
+;;; session (204), and a session idle for :SESSION-TIMEOUT seconds ends at the
+;;; next request. Each ending calls MCP-PROTOCOL:END-MCP-SESSION. A request
+;;; without an id (2026-07-28 clients, or no id function) runs in a session of
+;;; its own that ends with it: no state is shared between clients. The
+;;; default id function draws 24 octets from secrets-protocol's CSPRNG; with
+;;; no secrets backend installed it returns NIL and the server is stateless.
+;;; Ids are capped by the server's :MAX-SESSIONS: past it initialize still
+;;; succeeds, without an id.
+
+(defstruct (%sessions (:constructor %make-sessions (id-function timeout)))
+  id-function
+  timeout
+  (table (make-hash-table :test 'equal))
+  (lock (concurrency-protocol:make-lock :name "mcp-http-sessions")))
+
+(defun %default-session-id ()
+  "A URL-safe id from secrets-protocol's CSPRNG, or NIL without a secrets backend."
+  (when secrets-protocol:*secrets-backend*
+    (secrets-protocol:token-urlsafe 24)))
+
+(defun %now ()
+  (/ (get-internal-real-time) internal-time-units-per-second))
+
+(defun %sweep-sessions (server sessions)
+  "End the sessions idle for longer than the timeout."
+  (let ((timeout (%sessions-timeout sessions))
+        (expired '()))
+    (when timeout
+      (let ((cutoff (- (%now) timeout))
+            (table (%sessions-table sessions)))
+        (concurrency-protocol:with-lock ((%sessions-lock sessions))
+          (maphash (lambda (id seen) (when (< seen cutoff) (push id expired))) table)
+          (dolist (id expired) (remhash id table)))))
+    (dolist (id expired)
+      (mcp-protocol:end-mcp-session server id))))
+
+(defun %touch-session (sessions id)
+  "T when ID is a live session; its idle clock starts again."
+  (concurrency-protocol:with-lock ((%sessions-lock sessions))
+    (let ((table (%sessions-table sessions)))
+      (when (nth-value 1 (gethash id table))
+        (setf (gethash id table) (%now))
+        t))))
+
+(defun %add-session (server sessions id)
+  "Record ID. NIL when SERVER's :MAX-SESSIONS ids are live."
+  (let ((max (mcp-protocol:mcp-server-max-sessions server)))
+    (concurrency-protocol:with-lock ((%sessions-lock sessions))
+      (let ((table (%sessions-table sessions)))
+        (unless (and max (>= (hash-table-count table) max))
+          (setf (gethash id table) (%now))
+          t)))))
+
+(defun %drop-session (server sessions id)
+  "Forget ID and end its mcp-protocol session. T when it was live."
+  (when (concurrency-protocol:with-lock ((%sessions-lock sessions))
+          (remhash id (%sessions-table sessions)))
+    (mcp-protocol:end-mcp-session server id)
+    t))
+
+(defun %session-id-p (id)
+  "A non-empty string of visible ASCII (the Mcp-Session-Id rule)."
+  (and (stringp id) (plusp (length id))
+       (every (lambda (c) (char<= #\! c #\~)) id)))
+
+(defun %new-session-id (sessions)
+  "The id function's next id, or NIL. Anything else → TYPE-ERROR."
+  (let ((id (funcall (%sessions-id-function sessions))))
+    (unless (or (null id) (%session-id-p id))
+      (error 'type-error :datum id :expected-type '(or null (satisfies %session-id-p))))
+    id))
 
 (defun %header-mismatch (id message)
   (list 400
@@ -134,91 +318,153 @@ server, not a streamable HTTP one."))
        (%header-mismatch id "Mcp-Name does not match tool/prompt name or resource URI"))
       (t nil))))
 
-(defun make-mcp-app (server &key path allowed-origins)
+(defun %run-method (server env method params id id-present)
+  "Dispatch METHOD → (values RESPONSE OK-P)."
+  (handler-case
+      (let* ((sse (%wants-sse env))
+             (notes '())
+             (result (let ((mcp-protocol:*mcp-notifier*
+                             (lambda (note-method note-params)
+                               (when sse
+                                 (push (rpc-protocol:encode-notification note-method note-params)
+                                       notes)))))
+                       (mcp-protocol:dispatch-mcp-method server method params))))
+        (values
+         (cond
+           ((not id-present)
+            '(202 () ("")))
+           (sse
+            (list 200
+                  '(:content-type "text/event-stream; charset=utf-8"
+                    :cache-control "no-cache")
+                  (mapcar (lambda (data)
+                            (sse-protocol:encode-sse-event
+                             (sse-protocol:make-sse-event :event "message" :data data)))
+                          (append (reverse notes)
+                                  (list (rpc-protocol:encode-response result :id id))))))
+           (t
+            (list 200
+                  '(:content-type "application/json; charset=utf-8")
+                  (list (rpc-protocol:encode-response result :id id)))))
+         t))
+    (rpc-protocol:rpc-error (c)
+      (values (list (if (eql (rpc-protocol:rpc-error-code c)
+                             mcp-protocol:+mcp-error-header-mismatch+)
+                        400
+                        200)
+                    '(:content-type "application/json; charset=utf-8")
+                    (list (rpc-protocol:encode-error-response
+                           (rpc-protocol:rpc-error-code c)
+                           (or (rpc-protocol:rpc-error-message c) "rpc error")
+                           :id id :data (rpc-protocol:rpc-error-data c))))
+              nil))
+    (mcp-protocol:mcp-error (c)
+      (values (list 200
+                    '(:content-type "application/json; charset=utf-8")
+                    (list (rpc-protocol:encode-error-response
+                           (or (mcp-protocol:mcp-error-code c)
+                               rpc-protocol:+internal-error+)
+                           (or (mcp-protocol:mcp-error-message c) "mcp error")
+                           :id id :data (mcp-protocol:mcp-error-data c))))
+              nil))
+    ;; 0.5.0 (#17): anything else is a server fault; its text (paths, values)
+    ;; stays on the server.
+    (error ()
+      (values (%json-error 200 rpc-protocol:+internal-error+ "internal error" id) nil))))
+
+(defun %answer-message (server env msg sid sessions)
+  "The response to request object MSG, in session SID (or a new or one-off one)."
+  (let* ((method (gethash "method" msg))
+         (raw-params (gethash "params" msg))
+         (params (if (hash-table-p raw-params) raw-params (mcp-protocol:json-object)))
+         (id-present (nth-value 1 (gethash "id" msg)))
+         (id (gethash "id" msg)))
+    (when (and (not method)
+               (or (nth-value 1 (gethash "result" msg))
+                   (nth-value 1 (gethash "error" msg))))
+      ;; 0.4.0: a client's answer to a request the server sent. This app
+      ;; sends none, so it is accepted and dropped.
+      (return-from %answer-message '(202 () (""))))
+    (unless method
+      (return-from %answer-message
+        (%json-error 400 rpc-protocol:+invalid-request+ "missing method" id)))
+    (let ((mismatch (%check-mcp-headers env method params id)))
+      (when mismatch
+        (return-from %answer-message mismatch)))
+    (flet ((run () (%run-method server env method params id id-present))
+           (run-alone ()
+             (mcp-protocol:with-mcp-session (server (make-symbol "REQUEST"))
+               (values (%run-method server env method params id id-present)))))
+      (cond
+        (sid
+         (let ((mcp-protocol:*mcp-session* sid))
+           (values (run))))
+        ((and id-present (string= method "initialize"))
+         (let ((new (%new-session-id sessions)))
+           (if (null new)
+               (run-alone)
+               (multiple-value-bind (response ok)
+                   (let ((mcp-protocol:*mcp-session* new)) (run))
+                 (cond
+                   ((and ok (%add-session server sessions new))
+                    (list* (first response)
+                           (list* :mcp-session-id new (second response))
+                           (cddr response)))
+                   (t
+                    (mcp-protocol:end-mcp-session server new)
+                    response))))))
+        (t (run-alone))))))
+
+(defun make-mcp-app (server &key path allowed-origins allowed-hosts
+                              (session-id-function #'%default-session-id)
+                              (session-timeout 3600))
   "Clack app: POST JSON-RPC. Accept: text/event-stream → SSE message event.
-   GET is 405. Origin is validated (403). Header/body mismatch → -32020 / 400.
+   DELETE with Mcp-Session-Id ends that session; other methods are 405.
+   Host and Origin are checked (403): ALLOWED-HOSTS adds names to localhost,
+   127.0.0.1 and [::1] (:ANY: no Host check), ALLOWED-ORIGINS replaces the
+   Origin rule (header of backend.lisp, 0.5.0). Header/body mismatch → -32020 / 400.
+   A body that is not a JSON-RPC request object → 400 with -32700 / -32600.
    JSON-RPC notifications (no id) → 202 empty body. Server notifications sent while a
    request is handled (progress, log) precede the response as SSE message events; with
    a plain JSON response they are dropped. Request bodies:
    HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT (limit *MAX-REQUEST-BODY-BYTES*); a body
-   error answers its status (413, 400, 415)."
-  (lambda (env)
-    (block app
-      (when (and path (not (string= (or (getf env :path-info) "/") path)))
-        (return-from app
-          '(404 (:content-type "text/plain") ("not found"))))
-      (unless (eq (getf env :request-method) :post)
-        (return-from app
-          '(405 (:content-type "text/plain" :allow "POST") ("POST only"))))
-      (unless (%origin-allowed-p env allowed-origins)
-        (return-from app
-          '(403 (:content-type "text/plain") ("forbidden origin"))))
-      (let* ((body (handler-case (http-server-protocol:request-body-text env)
-                     (http-server-protocol:request-body-error (c)
-                       (return-from app
-                         (http-server-protocol:request-body-error-response c)))))
-             (msg (rpc-protocol:decode-message body))
-             (method (gethash "method" msg))
-             (params (or (gethash "params" msg) (mcp-protocol:json-object)))
-             (id-present (nth-value 1 (gethash "id" msg)))
-             (id (gethash "id" msg)))
-        (when (and (not method)
-                   (or (nth-value 1 (gethash "result" msg))
-                       (nth-value 1 (gethash "error" msg))))
-          ;; 0.4.0: a client's answer to a request the server sent. This app
-          ;; sends none, so it is accepted and dropped.
-          (return-from app '(202 () (""))))
-        (unless method
+   error answers its status (413, 400, 415).
+   Sessions: SESSION-ID-FUNCTION (→ a visible-ASCII string, or NIL for none) names the
+   session a successful initialize opens; SESSION-TIMEOUT seconds idle (NIL: never)
+   end it. MCP-PROTOCOL:*MCP-SESSION* is bound per request."
+  (check-type allowed-hosts (or list (eql :any)))
+  (check-type allowed-origins list)
+  (check-type session-timeout (or null (real 0)))
+  (let ((sessions (%make-sessions session-id-function session-timeout)))
+    (lambda (env)
+      (block app
+        (when (and path (not (string= (or (getf env :path-info) "/") path)))
           (return-from app
-            (list 400 '(:content-type "application/json; charset=utf-8")
-                  (list (rpc-protocol:encode-error-response
-                         rpc-protocol:+invalid-request+ "missing method" :id id)))))
-        (let ((mismatch (%check-mcp-headers env method params id)))
-          (when mismatch
-            (return-from app mismatch)))
-        (handler-case
-            (let* ((sse (%wants-sse env))
-                   (notes '())
-                   (result (let ((mcp-protocol:*mcp-notifier*
-                                   (lambda (note-method note-params)
-                                     (when sse
-                                       (push (rpc-protocol:encode-notification note-method note-params)
-                                             notes)))))
-                             (mcp-protocol:dispatch-mcp-method server method params))))
-              (cond
-                ((not id-present)
-                 '(202 () ("")))
-                (sse
-                 (list 200
-                       '(:content-type "text/event-stream; charset=utf-8"
-                         :cache-control "no-cache")
-                       (mapcar (lambda (data)
-                                 (sse-protocol:encode-sse-event
-                                  (sse-protocol:make-sse-event :event "message" :data data)))
-                               (append (reverse notes)
-                                       (list (rpc-protocol:encode-response result :id id))))))
-                (t
-                 (list 200
-                       '(:content-type "application/json; charset=utf-8")
-                       (list (rpc-protocol:encode-response result :id id))))))
-          (rpc-protocol:rpc-error (c)
-            (list (if (eql (rpc-protocol:rpc-error-code c)
-                           mcp-protocol:+mcp-error-header-mismatch+)
-                      400
-                      200)
-                  '(:content-type "application/json; charset=utf-8")
-                  (list (rpc-protocol:encode-error-response
-                         (rpc-protocol:rpc-error-code c)
-                         (or (rpc-protocol:rpc-error-message c) "rpc error")
-                         :id id :data (rpc-protocol:rpc-error-data c)))))
-          (mcp-protocol:mcp-error (c)
-            (list 200
-                  '(:content-type "application/json; charset=utf-8")
-                  (list (rpc-protocol:encode-error-response
-                         (or (mcp-protocol:mcp-error-code c)
-                             rpc-protocol:+internal-error+)
-                         (or (mcp-protocol:mcp-error-message c) "mcp error")
-                         :id id :data (mcp-protocol:mcp-error-data c))))))))))
+            '(404 (:content-type "text/plain") ("not found"))))
+        (unless (member (getf env :request-method) '(:post :delete))
+          (return-from app
+            '(405 (:content-type "text/plain" :allow "POST, DELETE") ("POST only"))))
+        (let ((refusal (%request-refusal env allowed-hosts allowed-origins)))
+          (when refusal
+            (return-from app (list 403 '(:content-type "text/plain") (list refusal)))))
+        (%sweep-sessions server sessions)
+        (let ((sid (%header env "mcp-session-id")))
+          (when (and sid (not (%touch-session sessions sid)))
+            (return-from app
+              '(404 (:content-type "text/plain") ("unknown or expired session"))))
+          (when (eq (getf env :request-method) :delete)
+            (return-from app
+              (cond ((null sid)
+                     '(400 (:content-type "text/plain") ("Mcp-Session-Id required")))
+                    (t (%drop-session server sessions sid)
+                       '(204 () ())))))
+          (let ((body (handler-case (http-server-protocol:request-body-text env)
+                        (http-server-protocol:request-body-error (c)
+                          (return-from app
+                            (http-server-protocol:request-body-error-response c))))))
+            (multiple-value-bind (msg refusal) (%classify-message body)
+              (or refusal
+                  (%answer-message server env msg sid sessions)))))))))
 
 (defun %ensure-http-server ()
   (or http-server-protocol:*http-server-backend*
@@ -527,9 +773,16 @@ goes through %HANDLE-SSE-BODY."
 
 (defmethod mcp-protocol:backend-mcp-serve
     ((backend streamable-http-mcp-backend) server
-     &key (host "127.0.0.1") (port 8080) (path "/"))
+     &key (host "127.0.0.1") (port 8080) (path "/")
+       allowed-origins allowed-hosts
+       (session-id-function #'%default-session-id) (session-timeout 3600))
+  "Serve SERVER over HTTP (MAKE-MCP-APP; its keys pass through)."
   (%ensure-http-server)
-  (http-server-protocol:serve (make-mcp-app server :path path)
+  (http-server-protocol:serve (make-mcp-app server :path path
+                                                   :allowed-origins allowed-origins
+                                                   :allowed-hosts allowed-hosts
+                                                   :session-id-function session-id-function
+                                                   :session-timeout session-timeout)
                               :host host :port port))
 
 (use-streamable-http-mcp-backend)

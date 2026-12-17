@@ -3,6 +3,7 @@
 (defun %headers (&optional (accept "application/json"))
   (let ((h (make-hash-table :test 'equal)))
     (setf (gethash "accept" h) accept
+          (gethash "host" h) "127.0.0.1"
           (gethash "mcp-protocol-version" h) "2026-07-28"
           (gethash "mcp-method" h) "server/discover"
           (gethash "mcp-name" h) "test")
@@ -172,6 +173,7 @@
 (defun %call-headers (accept)
   (let ((h (make-hash-table :test 'equal)))
     (setf (gethash "accept" h) accept
+          (gethash "host" h) "127.0.0.1"
           (gethash "mcp-protocol-version" h) "2025-11-25"
           (gethash "mcp-method" h) "tools/call"
           (gethash "mcp-name" h) "work")

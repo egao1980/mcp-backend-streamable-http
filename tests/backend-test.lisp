@@ -234,3 +234,19 @@
                                                              '(vector (unsigned-byte 8)))
                                            :headers (%headers)))))
         "bad UTF-8: 400")))
+
+(deftest http-server-backend-required-is-declared-and-named
+  ;; Fresh install without Hunchentoot: backend-mcp-serve names the system to
+  ;; install instead of an undeclared ASDF load failure (#13).
+  (let ((http-server-protocol:*http-server-backend* nil))
+    (let ((c (handler-case
+                 (progn (mcp-backend-streamable-http::%ensure-http-server) nil)
+               (mcp-backend-streamable-http:mcp-http-server-required (c) c))))
+      (ok (typep c 'mcp-backend-streamable-http:mcp-http-server-required))
+      (ok (equal "http-server-backend-hunchentoot"
+                 (and c (mcp-backend-streamable-http:mcp-http-server-required-system c))))))
+  (let ((system (asdf:find-system "mcp-backend-streamable-http/hunchentoot" nil)))
+    (ok system "the /hunchentoot subsystem exists")
+    (ok (member "http-server-backend-hunchentoot"
+                (asdf:system-depends-on system) :test #'equal)
+        "it declares http-server-backend-hunchentoot")))

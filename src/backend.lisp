@@ -52,6 +52,17 @@
   (:documentation "The server at URL answered as a legacy HTTP+SSE (2024-11-05)
 server, not a streamable HTTP one."))
 
+(define-condition mcp-http-server-required (mcp-protocol:mcp-error)
+  ((system :initarg :system :initform "http-server-backend-hunchentoot"
+           :reader mcp-http-server-required-system))
+  (:default-initargs :code nil)
+  (:report (lambda (c s)
+             (format s "No HTTP server backend is loaded. Install and load ~A, or load the MCP-BACKEND-STREAMABLE-HTTP/HUNCHENTOOT system."
+                     (mcp-http-server-required-system c))))
+  (:documentation "BACKEND-MCP-SERVE needs an HTTP server backend; none is
+loaded. The system in SYSTEM supplies it (the /HUNCHENTOOT subsystem loads that
+with this backend)."))
+
 (defclass streamable-http-mcp-backend (mcp-protocol:mcp-backend) ())
 
 (defun make-streamable-http-mcp-backend ()
@@ -360,11 +371,11 @@ refuses as a request."
         (t (funcall guarded env))))))
 
 (defun %ensure-http-server ()
+  "The HTTP server backend bound in HTTP-SERVER-PROTOCOL, or a typed error
+naming the system a caller can install/load to get one."
   (or http-server-protocol:*http-server-backend*
-      (progn
-        (asdf:load-system "http-server-backend-hunchentoot")
-        (funcall (find-symbol "USE-HUNCHENTOOT-BACKEND"
-                              :http-server-backend-hunchentoot)))))
+      (error 'mcp-http-server-required
+             :system "http-server-backend-hunchentoot")))
 
 (defclass streamable-http-rpc-transport (rpc-protocol:rpc-transport)
   ((url :initarg :url :initform nil :accessor transport-url)

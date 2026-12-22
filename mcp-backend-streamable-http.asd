@@ -1,5 +1,5 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.5.1"
+  :version "0.5.2"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / optional SSE): caller headers, the server's SSE notifications and requests routed to the client, legacy HTTP+SSE servers reported as MCP-TRANSPORT-UNSUPPORTED"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -34,3 +34,10 @@
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
+
+(defsystem "mcp-backend-streamable-http/hunchentoot"
+  :description "Streamable HTTP MCP server backend with the Hunchentoot HTTP server backend loaded"
+  :author "Nikolai Matiushev"
+  :license "MIT"
+  :depends-on ("mcp-backend-streamable-http" "http-server-backend-hunchentoot")
+  :in-order-to ((test-op (test-op "mcp-backend-streamable-http/tests"))))

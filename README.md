@@ -1,6 +1,6 @@
 # mcp-backend-streamable-http
 
-Streamable HTTP backend for [`mcp-protocol`](https://github.com/egao1980/mcp-protocol). POST JSON-RPC; `Accept: text/event-stream` wraps the JSON body as an SSE `message` event. DELETE ends a session. GET is 405.
+Streamable HTTP backend for [`mcp-protocol`](https://github.com/egao1980/mcp-protocol). POST JSON-RPC; `Accept: text/event-stream` wraps the JSON body as an SSE `message` event. DELETE ends a session. The server answers GET with 405; the client reads a GET stream when a server offers one (0.8.0).
 
 Client POSTs send `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`.
 `Mcp-Name` is the tool/prompt name or resource URI for `tools/call` /
@@ -15,7 +15,7 @@ Server MUST-gaps:
 - A POST whose `Content-Type` is not `application/json` (missing included) → **415** (0.6.0, `http-server-protocol:request-body-text :require-type`, http-server-protocol 0.10.0). Breaking: in-process callers must put `:content-type` in the env.
 - Header/body mismatch → JSON-RPC **`-32020` HeaderMismatch**, HTTP **400**.
 - Notification POST (no JSON-RPC `id`) → **202** empty body.
-- Server notifications sent while a request runs (`send-progress`, `mcp-log`) come before the response as SSE `message` events when the client accepts `text/event-stream`. With a JSON response they are dropped. There is no GET stream, so notifications outside a request (resource updates) are not delivered over HTTP.
+- Server notifications sent while a request runs (`send-progress`, `mcp-log`) come before the response as SSE `message` events when the client accepts `text/event-stream`. With a JSON response they are dropped. The server has no GET stream, so its notifications outside a request (resource updates) are not delivered over HTTP; the client takes them from servers that offer one (Client 0.8.0).
 
 ```lisp
 (asdf:load-system "mcp-backend-streamable-http") ; app, client and server
@@ -35,8 +35,8 @@ Server MUST-gaps:
 ## Client (0.4.0)
 
 - `:headers` (alist or hash table of strings, e.g. `(("Authorization" . "Bearer …"))`) go on every POST after the MCP headers. A header that names an MCP header (`Content-Type`, `Accept`, `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Session-Id`) is dropped.
-- In an SSE response, the server's notifications go to the client's handlers (mcp-protocol 0.4.0 `mcp-client-handle-notification`: list_changed, log, progress, the notification hook), in order, before the call returns. The server's requests (ping, `roots/list`, sampling, elicitation) go to `mcp-client-handle-request`, and the answer is POSTed back. `backend-mcp-connect` takes the client's `:roots :sampling-handler :elicitation-handler :log-handler :progress-handler :on-tools-changed :notification-hook`. The body is read whole, so a server that waits for its answer before it ends the stream is not served yet. There is no GET stream either.
-- A legacy HTTP+SSE server (2024-11-05) signals `mcp-transport-unsupported` (an `mcp-error`; readers `-url`, `-transport` → `:sse`, `-status`) before the first successful response. That is HTTP 405 to the POST, or an SSE `endpoint` event.
+- In an SSE response, the server's notifications go to the client's handlers (mcp-protocol 0.4.0 `mcp-client-handle-notification`: list_changed, log, progress, the notification hook), in order, before the call returns. The server's requests (ping, `roots/list`, sampling, elicitation) go to `mcp-client-handle-request`, and the answer is POSTed back. `backend-mcp-connect` takes the client's `:roots :sampling-handler :elicitation-handler :log-handler :progress-handler :on-tools-changed :notification-hook`. Since 0.8.0 the stream is read as it arrives (below).
+- `mcp-transport-unsupported` (an `mcp-error`; readers `-url`, `-transport` → `:sse`, `-status`) before the first successful response: HTTP 405 to the POST and no `endpoint` event on the GET probe, or an `endpoint` event in a 2xx POST answer. Since 0.8.0 a legacy server with an `endpoint` event is spoken (below).
 
 ```lisp
 (handler-case
@@ -46,6 +46,25 @@ Server MUST-gaps:
                               :probe t)
   (mcp-backend-streamable-http:mcp-transport-unsupported (c)
     (format t "~a~%" c)))
+```
+
+## Client (0.8.0)
+
+- **POST streams.** Every POST asks for `:want-stream t`. An SSE answer is read event by event (`sse-protocol:make-sse-reader`): a notification goes to the client's handlers, a server request is answered by POST at once, while the stream stays open. At the response with the call's id the body is closed and the call returns; later events are not waited for. A stream that ends without it → `rpc-error` "no JSON-RPC response". A JSON answer, or a backend that returns a whole body, is read whole as before.
+- **GET stream.** `(open-server-stream client)` → a `server-stream`, or NIL when the server answers the GET with 405. The GET carries `Accept: text/event-stream`, `MCP-Protocol-Version`, `Mcp-Session-Id` and the caller's `:headers`. A reader thread (concurrency-protocol, "mcp-http-server-stream") routes its events: notifications to the client's handlers, requests answered by POST. `server-stream-open-p` is true while it runs. `(close-server-stream s)` closes the body and joins the reader, without waiting for the server; a second call does nothing. The reader thread uses the opener's `http-protocol:*http-backend*`, `*http-client*` and `event-protocol:*event-backend*`.
+- **Legacy HTTP+SSE (2024-11-05).** Before the first success, a POST answered 405 or 404 makes the client GET the URL. When the first event is `endpoint`, its data is resolved against the URL (query kept) and the transport speaks HTTP+SSE: messages are POSTed to the endpoint, responses come on the GET stream and are matched by id, the failed request is sent again. `(transport-kind transport)` → `:sse` (else `:streamable-http`). `rpc-protocol:rpc-close` on the transport closes the stream and its reader. `:timeout` bounds the POST and the wait for the response (`rpc-protocol:rpc-timeout`); the stream's end fails the waiting calls (`rpc-protocol:rpc-transport-error`). No `endpoint` after a 404 → the original HTTP error.
+- Handlers run on the thread that reads the stream: a slow `:on-request` holds the events behind it. On a legacy transport a handler cannot wait for a response on its own stream (`rpc-transport-error`).
+- Not yet: reconnects, `Last-Event-ID` resumption.
+
+```lisp
+(let* ((client (mcp-protocol:mcp-connect :url "http://127.0.0.1:8080/mcp" :probe t
+                                         :on-tools-changed (lambda (c) (declare (ignore c)) …)))
+       (stream (mcp-backend-streamable-http:open-server-stream client)))
+  (unwind-protect (… work …)
+    (when stream (mcp-backend-streamable-http:close-server-stream stream))))
+
+;; legacy server: same calls; close the transport when done
+(rpc-protocol:rpc-close (mcp-protocol:mcp-client-transport client))
 ```
 
 ## Server: Host, Origin, sessions (0.5.0)

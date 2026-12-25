@@ -5,15 +5,16 @@
 ;;; (#18). The app is called with Clack envs; no socket.
 
 (defun %env (&key (method :post) body host origin session (port 8080)
-               (scheme "http"))
+               (scheme "http") (content-type "application/json"))
   (let ((h (make-hash-table :test 'equal)))
     (setf (gethash "accept" h) "application/json")
     (when host (setf (gethash "host" h) host))
     (when origin (setf (gethash "origin" h) origin))
     (when session (setf (gethash "mcp-session-id" h) session))
-    (list :request-method method :path-info "/" :url-scheme scheme
-          :server-name "127.0.0.1" :server-port port
-          :raw-body (or body (%discover-body)) :headers h)))
+    (list* :request-method method :path-info "/" :url-scheme scheme
+           :server-name "127.0.0.1" :server-port port
+           :raw-body (or body (%discover-body)) :headers h
+           (and content-type (list :content-type content-type)))))
 
 (defun %plain-server ()
   (make-instance 'mcp-protocol:mcp-server :name "hardening" :version "0.1.0"))
@@ -115,6 +116,20 @@
       (ok (eql 200 (first res)) (format nil "got ~s" (first res)))
       (ok (eql rpc-protocol:+internal-error+ (and (integerp (first res)) (%error-code res))))
       (ok (not (search "passwd" (format nil "~a" (third res))))))))
+
+;;; #24 Content-Type: http-server-protocol :require-type
+
+(deftest-parametrize post-content-type
+    ((content-type status)
+     :ids ("json" "json-charset" "text" "missing" "json-suffix")
+     ("application/json" 200)
+     ("application/json; charset=utf-8" 200)
+     ("text/plain" 415)
+     (nil 415)
+     ("application/vnd.api+json" 415))
+  (let* ((app (mcp-backend-streamable-http:make-mcp-app (%plain-server)))
+         (res (funcall app (%env :host "127.0.0.1:8080" :content-type content-type))))
+    (ok (eql status (first res)) (format nil "~s → ~s" content-type (first res)))))
 
 ;;; #18 sessions
 

@@ -31,6 +31,8 @@
          (app (mcp-backend-streamable-http:make-mcp-app server))
          (res (funcall app (list :request-method :post
                                  :path-info "/"
+                                 :content-type
+                                 "application/json"
                                  :raw-body (%discover-body)
                                  :headers (%headers)))))
     (ok (eql 200 (first res)))
@@ -47,6 +49,8 @@
          (app (mcp-backend-streamable-http:make-mcp-app server))
          (res (funcall app (list :request-method :post
                                  :path-info "/"
+                                 :content-type
+                                 "application/json"
                                  :raw-body (%discover-body)
                                  :headers (%headers "text/event-stream")))))
     (ok (eql 200 (first res)))
@@ -98,6 +102,8 @@
     (setf (gethash "origin" headers) "http://evil.example")
     (let ((res (funcall app (list :request-method :post
                                   :path-info "/"
+                                  :content-type
+                                  "application/json"
                                   :raw-body (%discover-body)
                                   :headers headers))))
       (ok (eql 403 (first res))))))
@@ -109,6 +115,8 @@
     (setf (gethash "mcp-method" headers) "tools/list")
     (let* ((res (funcall app (list :request-method :post
                                    :path-info "/"
+                                   :content-type
+                                   "application/json"
                                    :raw-body (%discover-body)
                                    :headers headers)))
            (msg (rpc-protocol:decode-message (first (third res)))))
@@ -126,6 +134,8 @@
     (setf (gethash "mcp-method" headers) "notifications/cancelled")
     (let ((res (funcall app (list :request-method :post
                                   :path-info "/"
+                                  :content-type
+                                  "application/json"
                                   :raw-body body
                                   :headers headers))))
       (ok (eql 202 (first res)))
@@ -163,6 +173,8 @@
           (gethash "mcp-name" headers) "echo")
     (let* ((res (funcall app (list :request-method :post
                                    :path-info "/"
+                                   :content-type
+                                   "application/json"
                                    :raw-body body
                                    :headers headers)))
            (msg (rpc-protocol:decode-message (first (third res)))))
@@ -201,6 +213,8 @@
 (deftest sse-response-carries-request-notifications
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%progress-server)))
          (res (funcall app (list :request-method :post :path-info "/"
+                                 :content-type
+                                 "application/json"
                                  :raw-body (%call-body)
                                  :headers (%call-headers "application/json, text/event-stream"))))
          (events (mapcar (lambda (chunk)
@@ -215,6 +229,8 @@
 (deftest json-response-drops-notifications
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%progress-server)))
          (res (funcall app (list :request-method :post :path-info "/"
+                                 :content-type
+                                 "application/json"
                                  :raw-body (%call-body)
                                  :headers (%call-headers "application/json")))))
     (ok (= 1 (length (third res))))
@@ -226,10 +242,14 @@
               (make-instance 'mcp-protocol:mcp-server :name "limits" :version "0.1.0"))))
     (let ((http-server-protocol:*max-request-body-bytes* 16))
       (ok (eql 413 (first (funcall app (list :request-method :post :path-info "/"
+                                             :content-type
+                                             "application/json"
                                              :raw-body (%discover-body)
                                              :headers (%headers)))))
           "over the limit: 413"))
     (ok (eql 400 (first (funcall app (list :request-method :post :path-info "/"
+                                           :content-type
+                                           "application/json"
                                            :raw-body (coerce #(123 255 125)
                                                              '(vector (unsigned-byte 8)))
                                            :headers (%headers)))))

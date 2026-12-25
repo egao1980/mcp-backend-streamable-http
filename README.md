@@ -18,10 +18,7 @@ Server MUST-gaps:
 - Server notifications sent while a request runs (`send-progress`, `mcp-log`) come before the response as SSE `message` events when the client accepts `text/event-stream`. With a JSON response they are dropped. There is no GET stream, so notifications outside a request (resource updates) are not delivered over HTTP.
 
 ```lisp
-(asdf:load-system "mcp-backend-streamable-http") ; app and client
-;; For MCP-SERVE, also load an HTTP server backend: the subsystem below pulls
-;; in Hunchentoot (or load another backend and call its USE-…-BACKEND):
-;; (asdf:load-system "mcp-backend-streamable-http/hunchentoot")
+(asdf:load-system "mcp-backend-streamable-http") ; app, client and server
 (mcp-backend-streamable-http:use-streamable-http-mcp-backend)
 
 ;; Clack app (no live server required for tests)
@@ -55,11 +52,28 @@ Server MUST-gaps:
 
 - **Host / Origin (DNS rebinding).** The `Host` header must be `localhost`, `127.0.0.1` or `[::1]` at the bound port, or a name in `:allowed-hosts` (`"name"` = at the bound port, `"name:port"` exact). Names and ports compare exactly, no prefixes. A missing or malformed `Host` is refused. An `Origin`, when sent, must name an allowed host too; `:allowed-origins` replaces that rule with an exact list. `:allowed-hosts :any` drops the Host check (a proxy checks it); `Origin` must then match `Host`.
 - **Sessions** (mcp-protocol 0.8.0). A successful `initialize` answers `Mcp-Session-Id`; requests that carry it run in that session (`mcp-protocol:*mcp-session*`): subscriptions, log level, protocol version. Unknown or expired id → **404**. `DELETE` with the id → **204**, state dropped. Idle for `:session-timeout` seconds (3600; NIL = never) → dropped. A request without an id runs in a session of its own, so clients never share state. Ids come from `:session-id-function`; the default draws from secrets-protocol's CSPRNG and returns NIL (stateless server) when no secrets backend is installed. Capped by the server's `:max-sessions`.
-- `mcp-serve` / `backend-mcp-serve` take `:allowed-hosts :allowed-origins :session-id-function :session-timeout`, like `make-mcp-app`. They need an HTTP server backend (`http-server-protocol:*http-server-backend*`); load **`mcp-backend-streamable-http/hunchentoot`** or another `http-server-backend-*` and select it. With none loaded they signal **`mcp-http-server-required`** (readers: `mcp-http-server-required-system`), naming `http-server-backend-hunchentoot` to install.
+- `mcp-serve` / `backend-mcp-serve` take `:allowed-hosts :allowed-origins :authenticate :session-id-function :session-timeout`, like `make-mcp-app`, and return the `http-server-protocol` server (`server-port`, `stop`; `:port 0` picks a free port). They serve on `http-server-protocol:*http-server-backend*`, or on **http-server-backend-async** (a declared dependency) when that is NIL (0.7.0). Nothing is loaded at run time. 0.7.0 drops the `/hunchentoot` subsystem and `mcp-http-server-required`: to serve on Hunchentoot, load `http-server-backend-hunchentoot` and bind `*http-server-backend*`.
 
 ```lisp
 (mcp-protocol:mcp-serve server :host "0.0.0.0" :port 8080
                                :allowed-hosts '("mcp.internal.example"))
+```
+
+## Server: caller authentication (0.7.0)
+
+- `:authenticate` on `make-mcp-app` / `mcp-serve`: a function of the Clack env → a principal, or NIL → **401** with `WWW-Authenticate: Bearer`. Checked after the Host / Origin guard, before the session and the body. Without it every caller is anonymous.
+- Handlers (tools, resources, prompts) read the principal as `rpc-protocol:*rpc-principal*` (rpc-protocol 0.3.0, as in rpc-backend-http and a2a-protocol). Never take it from the request payload.
+- A session serves only the principal that opened it (`equal`); another principal with that `Mcp-Session-Id` gets **404**, as for an unknown id.
+- `(bearer-authenticator tokens)`: the stock function. TOKENS is an alist or hash table of token string → principal (non-NIL; an empty token or a NIL principal is a `type-error`), copied when called. `Authorization: Bearer <token>` (scheme in any case); every token is compared, each with `secrets-protocol:constant-time-equal`.
+- Paths outside the MCP app (`/health` and the like) are the caller's own routing.
+
+```lisp
+(mcp-protocol:mcp-serve server :host "0.0.0.0" :port 8080
+                               :allowed-hosts '("mcp.lan")
+                               :authenticate (mcp-backend-streamable-http:bearer-authenticator
+                                              '(("tok-mac" . "mac") ("tok-win" . "win"))))
+;; in a tool handler:
+(lambda (args) (declare (ignore args)) (format nil "hello ~a" rpc-protocol:*rpc-principal*))
 ```
 
 ## License

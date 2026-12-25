@@ -52,17 +52,6 @@
   (:documentation "The server at URL answered as a legacy HTTP+SSE (2024-11-05)
 server, not a streamable HTTP one."))
 
-(define-condition mcp-http-server-required (mcp-protocol:mcp-error)
-  ((system :initarg :system :initform "http-server-backend-hunchentoot"
-           :reader mcp-http-server-required-system))
-  (:default-initargs :code nil)
-  (:report (lambda (c s)
-             (format s "No HTTP server backend is loaded. Install and load ~A, or load the MCP-BACKEND-STREAMABLE-HTTP/HUNCHENTOOT system."
-                     (mcp-http-server-required-system c))))
-  (:documentation "BACKEND-MCP-SERVE needs an HTTP server backend; none is
-loaded. The system in SYSTEM supplies it (the /HUNCHENTOOT subsystem loads that
-with this backend)."))
-
 (defclass streamable-http-mcp-backend (mcp-protocol:mcp-backend) ())
 
 (defun make-streamable-http-mcp-backend ()
@@ -147,26 +136,26 @@ refuses as a request."
       (let ((cutoff (- (%now) timeout))
             (table (%sessions-table sessions)))
         (concurrency-protocol:with-lock ((%sessions-lock sessions))
-          (maphash (lambda (id seen) (when (< seen cutoff) (push id expired))) table)
+          (maphash (lambda (id entry) (when (< (car entry) cutoff) (push id expired))) table)
           (dolist (id expired) (remhash id table)))))
     (dolist (id expired)
       (mcp-protocol:end-mcp-session server id))))
 
-(defun %touch-session (sessions id)
-  "T when ID is a live session; its idle clock starts again."
+(defun %touch-session (sessions id principal)
+  "T when ID is a live session opened by PRINCIPAL (EQUAL); its idle clock starts again."
   (concurrency-protocol:with-lock ((%sessions-lock sessions))
-    (let ((table (%sessions-table sessions)))
-      (when (nth-value 1 (gethash id table))
-        (setf (gethash id table) (%now))
+    (let ((entry (gethash id (%sessions-table sessions))))
+      (when (and entry (equal (cdr entry) principal))
+        (setf (car entry) (%now))
         t))))
 
-(defun %add-session (server sessions id)
-  "Record ID. NIL when SERVER's :MAX-SESSIONS ids are live."
+(defun %add-session (server sessions id principal)
+  "Record ID as PRINCIPAL's session. NIL when SERVER's :MAX-SESSIONS ids are live."
   (let ((max (mcp-protocol:mcp-server-max-sessions server)))
     (concurrency-protocol:with-lock ((%sessions-lock sessions))
       (let ((table (%sessions-table sessions)))
         (unless (and max (>= (hash-table-count table) max))
-          (setf (gethash id table) (%now))
+          (setf (gethash id table) (cons (%now) principal))
           t)))))
 
 (defun %drop-session (server sessions id)
@@ -298,7 +287,7 @@ refuses as a request."
                (multiple-value-bind (response ok)
                    (let ((mcp-protocol:*mcp-session* new)) (run))
                  (cond
-                   ((and ok (%add-session server sessions new))
+                   ((and ok (%add-session server sessions new rpc-protocol:*rpc-principal*))
                     (list* (first response)
                            (list* :mcp-session-id new (second response))
                            (cddr response)))
@@ -307,14 +296,68 @@ refuses as a request."
                     response))))))
         (t (run-alone))))))
 
-(defun make-mcp-app (server &key path allowed-origins allowed-hosts
+;;; 0.7.0 (#27): caller authentication. :AUTHENTICATE is a function of the
+;;; Clack env → a principal, or NIL to refuse (401, WWW-Authenticate: Bearer),
+;;; checked after the Host / Origin guard and before the session and the body.
+;;; The principal is RPC-PROTOCOL:*RPC-PRINCIPAL* while the request is handled,
+;;; and a session answers only the principal that opened it (EQUAL); another
+;;; one gets 404, as for an unknown id.
+
+(defparameter +unauthorized-response+
+  '(401 (:content-type "text/plain" :www-authenticate "Bearer")
+    ("Authorization: Bearer <token> required")))
+
+(defun %bearer-token (env)
+  "The token of ENV's `Authorization: Bearer <token>` header (scheme in any case), or NIL."
+  (let* ((value (%header env "authorization"))
+         (space (and (stringp value) (position #\Space value))))
+    (when (and space (string-equal "Bearer" value :end2 space))
+      (let ((token (string-trim " " (subseq value space))))
+        (and (plusp (length token)) token)))))
+
+(defun %token-entries (tokens)
+  "TOKENS (alist or hash table, token string → principal) → a fresh alist of
+(octets . principal). An empty token or a NIL principal → TYPE-ERROR."
+  (let ((entries '()))
+    (flet ((add (token principal)
+             (unless (and (stringp token) (plusp (length token)))
+               (error 'type-error :datum token :expected-type '(and string (not (string 0)))))
+             (unless principal
+               (error 'type-error :datum principal :expected-type '(not null)))
+             (push (cons (babel:string-to-octets token :encoding :utf-8) principal) entries)))
+      (etypecase tokens
+        (hash-table (maphash #'add tokens))
+        (list (loop for (token . principal) in tokens do (add token principal)))))
+    (nreverse entries)))
+
+(defun bearer-authenticator (tokens)
+  "An :AUTHENTICATE function for MAKE-MCP-APP / MCP-SERVE: the principal TOKENS
+   maps the request's `Authorization: Bearer <token>` to, or NIL. TOKENS is an
+   alist or hash table of token string → principal (non-NIL), copied now. Every
+   token is compared, each in constant time (SECRETS-PROTOCOL:CONSTANT-TIME-EQUAL)."
+  (let ((entries (%token-entries tokens)))
+    (lambda (env)
+      (let ((given (%bearer-token env)))
+        (when given
+          (let ((octets (babel:string-to-octets given :encoding :utf-8))
+                (found nil))
+            (dolist (entry entries found)
+              (when (and (secrets-protocol:constant-time-equal octets (car entry))
+                         (null found))
+                (setf found (cdr entry))))))))))
+
+(defun make-mcp-app (server &key path allowed-origins allowed-hosts authenticate
                               (session-id-function #'%default-session-id)
                               (session-timeout 3600))
   "Clack app: POST JSON-RPC. Accept: text/event-stream → SSE message event.
    DELETE with Mcp-Session-Id ends that session; other methods are 405.
    Host and Origin are checked (403) by MIDDLEWARE-CORS:WRAP-ORIGIN-GUARD:
    ALLOWED-HOSTS adds names to localhost, 127.0.0.1 and [::1] (:ANY: no Host
-   check), ALLOWED-ORIGINS replaces the Origin rule. Header/body mismatch →
+   check), ALLOWED-ORIGINS replaces the Origin rule. AUTHENTICATE (0.7.0): a
+   function of the env → principal, or NIL → 401 with WWW-Authenticate: Bearer
+   (see BEARER-AUTHENTICATOR); without it every caller is anonymous (NIL). The
+   principal is RPC-PROTOCOL:*RPC-PRINCIPAL* in the handlers, and a session
+   serves only the principal that opened it (another gets 404). Header/body mismatch →
    -32020 / 400. A body RPC-PROTOCOL-JSON:CLASSIFY-REQUEST refuses (not JSON, a
    batch, not a JSON-RPC 2.0 request object, params not an object) → 400 with
    -32700 / -32600; a client's answer to a server request → 202.
@@ -331,38 +374,43 @@ refuses as a request."
   (check-type allowed-hosts (or list (eql :any)))
   (check-type allowed-origins list)
   (check-type session-timeout (or null (real 0)))
+  (check-type authenticate (or null function symbol))
   (let* ((sessions (%make-sessions session-id-function session-timeout))
          (guarded
            (middleware-cors:wrap-origin-guard
             (lambda (env)
               (block app
-                (%sweep-sessions server sessions)
-                (let ((sid (%header env "mcp-session-id")))
-                  (when (and sid (not (%touch-session sessions sid)))
-                    (return-from app
-                      '(404 (:content-type "text/plain") ("unknown or expired session"))))
-                  (when (eq (getf env :request-method) :delete)
-                    (return-from app
-                      (cond ((null sid)
-                             '(400 (:content-type "text/plain") ("Mcp-Session-Id required")))
-                            (t (%drop-session server sessions sid)
-                               '(204 () ())))))
-                  (let ((body (handler-case (http-server-protocol:request-body-text
-                                             env :require-type "application/json")
-                                (http-server-protocol:request-body-error (c)
-                                  (return-from app
-                                    (http-server-protocol:request-body-error-response c))))))
-                    (multiple-value-bind (kind value)
-                        (rpc-protocol-json:classify-request body :batch nil :params :object)
-                      (case kind
-                        ((:request :notification)
-                         (%answer-message server env value sid sessions))
-                        (t
-                         (if (%client-answer-p body)
-                             '(202 () (""))
-                             (list 400
-                                   '(:content-type "application/json; charset=utf-8")
-                                   (list value))))))))))
+                (let ((principal (and authenticate (funcall authenticate env))))
+                  (when (and authenticate (null principal))
+                    (return-from app +unauthorized-response+))
+                  (%sweep-sessions server sessions)
+                  (let ((rpc-protocol:*rpc-principal* principal)
+                        (sid (%header env "mcp-session-id")))
+                    (when (and sid (not (%touch-session sessions sid principal)))
+                      (return-from app
+                        '(404 (:content-type "text/plain") ("unknown or expired session"))))
+                    (when (eq (getf env :request-method) :delete)
+                      (return-from app
+                        (cond ((null sid)
+                               '(400 (:content-type "text/plain") ("Mcp-Session-Id required")))
+                              (t (%drop-session server sessions sid)
+                                 '(204 () ())))))
+                    (let ((body (handler-case (http-server-protocol:request-body-text
+                                               env :require-type "application/json")
+                                  (http-server-protocol:request-body-error (c)
+                                    (return-from app
+                                      (http-server-protocol:request-body-error-response c))))))
+                      (multiple-value-bind (kind value)
+                          (rpc-protocol-json:classify-request body :batch nil :params :object)
+                        (case kind
+                          ((:request :notification)
+                           (%answer-message server env value sid sessions))
+                          (t
+                           (if (%client-answer-p body)
+                               '(202 () (""))
+                               (list 400
+                                     '(:content-type "application/json; charset=utf-8")
+                                     (list value)))))))))))
             :allowed-hosts allowed-hosts :allowed-origins allowed-origins)))
     (lambda (env)
       (cond
@@ -371,13 +419,6 @@ refuses as a request."
         ((not (member (getf env :request-method) '(:post :delete)))
          '(405 (:content-type "text/plain" :allow "POST, DELETE") ("POST only")))
         (t (funcall guarded env))))))
-
-(defun %ensure-http-server ()
-  "The HTTP server backend bound in HTTP-SERVER-PROTOCOL, or a typed error
-naming the system a caller can install/load to get one."
-  (or http-server-protocol:*http-server-backend*
-      (error 'mcp-http-server-required
-             :system "http-server-backend-hunchentoot")))
 
 (defclass streamable-http-rpc-transport (rpc-protocol:rpc-transport)
   ((url :initarg :url :initform nil :accessor transport-url)
@@ -671,15 +712,19 @@ goes through %HANDLE-SSE-BODY."
 (defmethod mcp-protocol:backend-mcp-serve
     ((backend streamable-http-mcp-backend) server
      &key (host "127.0.0.1") (port 8080) (path "/")
-       allowed-origins allowed-hosts
+       allowed-origins allowed-hosts authenticate
        (session-id-function #'%default-session-id) (session-timeout 3600))
-  "Serve SERVER over HTTP (MAKE-MCP-APP; its keys pass through)."
-  (%ensure-http-server)
+  "Serve SERVER over HTTP (MAKE-MCP-APP; its keys pass through, :AUTHENTICATE too).
+   On HTTP-SERVER-PROTOCOL:*HTTP-SERVER-BACKEND*, or http-server-backend-async
+   when that is NIL (0.7.0). → the HTTP-SERVER-PROTOCOL server (SERVER-PORT, STOP)."
   (http-server-protocol:serve (make-mcp-app server :path path
                                                    :allowed-origins allowed-origins
                                                    :allowed-hosts allowed-hosts
+                                                   :authenticate authenticate
                                                    :session-id-function session-id-function
                                                    :session-timeout session-timeout)
-                              :host host :port port))
+                              :host host :port port
+                              :backend (or http-server-protocol:*http-server-backend*
+                                           (http-server-backend-async:make-async-backend))))
 
 (use-streamable-http-mcp-backend)

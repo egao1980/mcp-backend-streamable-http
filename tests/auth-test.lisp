@@ -1,0 +1,136 @@
+(in-package #:mcp-backend-streamable-http/tests)
+
+;;; 0.7.0 (#27): :AUTHENTICATE (Clack env → principal or NIL) and
+;;; BEARER-AUTHENTICATOR. NIL → 401 with WWW-Authenticate: Bearer, before the
+;;; body is read; the principal is RPC-PROTOCOL:*RPC-PRINCIPAL* in handlers.
+
+(defun %auth-env (authorization &rest keys)
+  (let ((env (apply #'%env :host "127.0.0.1:8080" keys)))
+    (when authorization
+      (setf (gethash "authorization" (getf env :headers)) authorization))
+    env))
+
+(defun %whoami-server ()
+  (let ((server (%plain-server)))
+    (mcp-protocol:register-tool
+     server
+     (mcp-protocol:make-mcp-tool
+      "whoami"
+      :handler (lambda (args)
+                 (declare (ignore args))
+                 (format nil "~a" rpc-protocol:*rpc-principal*))))
+    server))
+
+(defun %whoami-body (&optional (id 5))
+  (rpc-protocol:encode-request "tools/call"
+                               (mcp-protocol:json-object "name" "whoami"
+                                                         "arguments" (mcp-protocol:json-object))
+                               :id id))
+
+(defun %answer-text (res)
+  (let* ((msg (rpc-protocol:decode-message (first (third res))))
+         (result (and (hash-table-p msg) (gethash "result" msg)))
+         (content (and (hash-table-p result) (gethash "content" result))))
+    (and content (gethash "text" (elt content 0)))))
+
+(defun %tokens ()
+  '(("tok-alice" . :alice) ("tok-bob" . :bob)))
+
+(defun %auth-app (&rest keys)
+  (apply #'mcp-backend-streamable-http:make-mcp-app (%whoami-server)
+         :authenticate (mcp-backend-streamable-http:bearer-authenticator (%tokens))
+         keys))
+
+(deftest-parametrize refused-callers
+    ((authorization)
+     :ids ("no-header" "wrong-token" "prefix-of-token" "token-and-more" "no-scheme"
+           "basic-scheme" "empty-token")
+     (nil)
+     ("Bearer nope")
+     ("Bearer tok-ali")
+     ("Bearer tok-alice2")
+     ("tok-alice")
+     ("Basic tok-alice")
+     ("Bearer "))
+  (let ((res (funcall (%auth-app) (%auth-env authorization :body (%whoami-body)))))
+    (ok (eql 401 (first res)) (format nil "~s → ~s" authorization (first res)))
+    (ok (equal "Bearer" (getf (second res) :www-authenticate)))))
+
+(deftest right-token-reaches-the-handler-as-principal
+  (let* ((app (%auth-app))
+         (res (funcall app (%auth-env "Bearer tok-alice" :body (%whoami-body)))))
+    (ok (eql 200 (first res)))
+    (ok (equal "ALICE" (%answer-text res)))))
+
+(deftest two-tokens-two-principals
+  (let ((app (%auth-app)))
+    (ok (equal "ALICE" (%answer-text (funcall app (%auth-env "Bearer tok-alice"
+                                                           :body (%whoami-body))))))
+    (ok (equal "BOB" (%answer-text (funcall app (%auth-env "Bearer tok-bob"
+                                                         :body (%whoami-body))))))
+    (ok (equal "BOB" (%answer-text (funcall app (%auth-env "bearer tok-bob"
+                                                         :body (%whoami-body)))))
+        "the scheme is case-insensitive")))
+
+(deftest refused-before-the-body-is-read
+  (let ((res (funcall (%auth-app) (%auth-env "Bearer nope" :body "{\"jsonrpc\""
+                                                          :content-type "text/plain"))))
+    (ok (eql 401 (first res)) "not 415 or 400: the body is never looked at")))
+
+(deftest host-guard-comes-first
+  (let ((res (funcall (%auth-app)
+                      (let ((env (%auth-env "Bearer tok-alice" :body (%whoami-body))))
+                        (setf (gethash "host" (getf env :headers)) "evil.example:8080")
+                        env))))
+    (ok (eql 403 (first res)))))
+
+(deftest delete-needs-a-principal-too
+  (let ((app (%auth-app)))
+    (ok (eql 401 (first (funcall app (%auth-env nil :method :delete :session "s-1")))))))
+
+(deftest custom-authenticate-sees-the-env
+  (let* ((app (mcp-backend-streamable-http:make-mcp-app
+               (%whoami-server)
+               :authenticate (lambda (env)
+                               (let ((key (gethash "x-api-key" (getf env :headers))))
+                                 (and (equal key "k1") "svc-1")))))
+         (env (%auth-env nil :body (%whoami-body))))
+    (ok (eql 401 (first (funcall app env))))
+    (setf (gethash "x-api-key" (getf env :headers)) "k1")
+    (ok (equal "svc-1" (%answer-text (funcall app env))))))
+
+(deftest no-authenticate-is-anonymous
+  (let ((res (funcall (mcp-backend-streamable-http:make-mcp-app (%whoami-server))
+                      (%auth-env nil :body (%whoami-body)))))
+    (ok (eql 200 (first res)))
+    (ok (equal "NIL" (%answer-text res)))))
+
+(deftest sessions-belong-to-their-principal
+  (let* ((app (%auth-app :session-id-function (%counter-ids)))
+         (open (funcall app (%auth-env "Bearer tok-alice" :body (%initialize-body 1))))
+         (sid (getf (second open) :mcp-session-id)))
+    (ok (equal "s-1" sid))
+    (ok (equal "ALICE" (%answer-text (funcall app (%auth-env "Bearer tok-alice" :session sid
+                                                           :body (%whoami-body))))))
+    (ok (eql 404 (first (funcall app (%auth-env "Bearer tok-bob" :session sid
+                                               :body (%whoami-body)))))
+        "another principal cannot use the session")
+    (ok (eql 404 (first (funcall app (%auth-env "Bearer tok-bob" :method :delete :session sid))))
+        "nor end it")
+    (ok (eql 204 (first (funcall app (%auth-env "Bearer tok-alice" :method :delete
+                                                                   :session sid)))))))
+
+(deftest bearer-authenticator-takes-a-hash-table
+  (let ((table (make-hash-table :test 'equal)))
+    (setf (gethash "t1" table) "p1")
+    (let ((auth (mcp-backend-streamable-http:bearer-authenticator table)))
+      (ok (equal "p1" (funcall auth (%auth-env "Bearer t1"))))
+      (ok (null (funcall auth (%auth-env "Bearer t2")))))))
+
+(deftest bearer-authenticator-checks-its-tokens
+  (ok (signals (mcp-backend-streamable-http:bearer-authenticator '(("" . :p)))
+               'type-error)
+      "an empty token")
+  (ok (signals (mcp-backend-streamable-http:bearer-authenticator '(("t" . nil)))
+               'type-error)
+      "a NIL principal"))

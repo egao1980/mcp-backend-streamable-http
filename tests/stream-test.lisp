@@ -241,7 +241,10 @@ function → the POST request URIs seen, oldest first."
                 (let ((write (funcall responder '(200 (:content-type "text/event-stream"
                                                        :cache-control "no-cache")))))
                   (funcall write (sse-protocol:encode-sse-event
-                                  (sse-protocol:make-sse-event :event "endpoint" :data endpoint)))
+                                  (sse-protocol:make-sse-event :event "endpoint"
+                                                               :data (if (functionp endpoint)
+                                                                         (funcall endpoint)
+                                                                         endpoint))))
                   (loop with deadline = (+ (get-internal-real-time)
                                            (* 10 internal-time-units-per-second))
                         while (< (get-internal-real-time) deadline)
@@ -357,3 +360,157 @@ function → the POST request URIs seen, oldest first."
       (mcp-protocol:mcp-initialize client)
       (ok (eq :streamable-http (mcp-backend-streamable-http:transport-kind
                                 (mcp-protocol:mcp-client-transport client)))))))
+
+;;; 0.8.1 (#30): the endpoint must be on the stream's origin (2024-11-05 spec).
+;;; Another origin is refused before any POST, so the caller's headers
+;;; (Authorization included) never reach it.
+
+(defun %recording-app ()
+  "An app that records every request it gets (method, URI, Authorization) and
+answers 202. → (values app seen), SEEN a function → the records, oldest first."
+  (let ((seen '()) (lock (concurrency-protocol:make-lock :name "recording")))
+    (values (lambda (env)
+              (concurrency-protocol:with-lock (lock)
+                (push (list (getf env :request-method) (getf env :request-uri)
+                            (gethash "authorization" (getf env :headers)))
+                      seen))
+              '(202 () ("")))
+            (lambda () (concurrency-protocol:with-lock (lock) (reverse seen))))))
+
+(deftest-parametrize legacy-cross-origin-endpoint-is-refused
+    ((make-endpoint) :ids ("another-port" "protocol-relative")
+     ((lambda (other-url) (format nil "~amessages?sessionId=abc" other-url)))
+     ((lambda (other-url)
+        (format nil "//~a/messages" (subseq other-url 7 (1- (length other-url)))))))
+  (multiple-value-bind (other seen) (%recording-app)
+    (with-http-app (other-url other)
+      (let ((endpoint (funcall make-endpoint other-url)))
+        (with-http-app (url (%legacy-sse-app (%busy-server) :endpoint endpoint))
+          (let ((client (%legacy-connect url :headers '(("Authorization" . "Bearer s3cret")))))
+            (handler-case (progn (mcp-protocol:mcp-initialize client)
+                            (ok nil "initialize must fail"))
+              (mcp-backend-streamable-http:mcp-cross-origin-endpoint (c)
+                (ok (typep c 'mcp-protocol:mcp-error))
+                (ok (equal url (mcp-backend-streamable-http:mcp-cross-origin-endpoint-url c)))
+                (ok (equal (format nil "~amessages~:[~;?sessionId=abc~]" other-url
+                                   (search "sessionId" endpoint))
+                           (mcp-backend-streamable-http:mcp-cross-origin-endpoint-endpoint c))
+                    "the resolved endpoint is named")
+                (ok (not (search "s3cret" (princ-to-string c))) "no token in the report")))
+            (ok (null (funcall seen)) "the other origin got no request")
+            (ok (eq :streamable-http (mcp-backend-streamable-http:transport-kind
+                                      (mcp-protocol:mcp-client-transport client)))
+                "the transport did not switch")))))))
+
+(deftest legacy-same-origin-absolute-endpoint-is-used
+  (let ((port-url nil))
+    (multiple-value-bind (app posts)
+        (%legacy-sse-app (%busy-server)
+                         :endpoint (lambda () (format nil "~amessages?sessionId=abc"
+                                                      (string-upcase port-url :end 4))))
+      (with-http-app (url app)
+        (setf port-url url)
+        (let ((client (%legacy-connect url)))
+          (mcp-protocol:mcp-initialize client)
+          (ok (eq :sse (mcp-backend-streamable-http:transport-kind
+                        (mcp-protocol:mcp-client-transport client))))
+          (ok (equal "done" (%tool-text (mcp-protocol:call-tool client "busy" nil))))
+          (ok (every (lambda (uri) (equal "/messages?sessionId=abc" uri)) (funcall posts)))
+          (rpc-protocol:rpc-close (mcp-protocol:mcp-client-transport client)))))))
+
+;;; 0.8.1 (#31): robustness of the client streams.
+
+(defmacro with-replaced-function ((name function) &body body)
+  "BODY with this system's internal NAME replaced by FUNCTION (a fault seam for
+own tests), restored after."
+  (let ((old (gensym "OLD")))
+    `(let ((,old (fdefinition ',name)))
+       (setf (fdefinition ',name) ,function)
+       (unwind-protect (progn ,@body)
+         (setf (fdefinition ',name) ,old)))))
+
+(defun %pinging-get-app (closed)
+  "%GET-STREAM-APP whose GET writes a notification every 0.1 s until a write
+fails (the client closed the body), then signals CLOSED."
+  (%get-stream-app :on-get (lambda (write env)
+                             (declare (ignore env))
+                             (loop repeat 100
+                                   while (ignore-errors
+                                           (funcall write (rpc-protocol:encode-notification
+                                                           "notifications/message" (%obj)))
+                                           t)
+                                   do (sleep 0.1))
+                             (concurrency-protocol:signal-semaphore closed))))
+
+(deftest get-body-is-closed-when-the-reader-cannot-start
+  (let ((closed (concurrency-protocol:make-semaphore)))
+    (with-http-app (url (%pinging-get-app closed))
+      (let ((client (%legacy-connect url :era :legacy)))
+        (mcp-protocol:mcp-initialize client)
+        (with-replaced-function (mcp-backend-streamable-http::%start-reader
+                                 (lambda (stream input)
+                                   (declare (ignore stream input))
+                                   (error "no threads")))
+          (ok (signals (mcp-backend-streamable-http:open-server-stream client) 'simple-error)))
+        (ok (%wait closed 5) "the GET body was closed")))))
+
+(deftest close-after-a-reader-failure-is-a-transport-error
+  (with-http-app (url (%pinging-get-app (concurrency-protocol:make-semaphore)))
+    (let ((client (%legacy-connect url :era :legacy)))
+      (mcp-protocol:mcp-initialize client)
+      (let ((stream nil) (died (concurrency-protocol:make-semaphore)))
+        (with-replaced-function (mcp-backend-streamable-http::%stream-event
+                                 (lambda (stream event)
+                                   (declare (ignore stream event))
+                                   (concurrency-protocol:signal-semaphore died)
+                                   (error "reader bug")))
+          (setf stream (mcp-backend-streamable-http:open-server-stream client))
+          (ok (%wait died 5)))
+        (loop repeat 50 while (mcp-backend-streamable-http:server-stream-open-p stream)
+              do (sleep 0.1))
+        (ok (not (mcp-backend-streamable-http:server-stream-open-p stream)) "the stream ended")
+        (handler-case (progn (mcp-backend-streamable-http:close-server-stream stream)
+                        (ok nil "close must report the reader's failure"))
+          (rpc-protocol:rpc-transport-error (c)
+            (ok (search "reader bug" (princ-to-string c)) "the cause is named")))
+        (ok (progn (mcp-backend-streamable-http:close-server-stream stream) t)
+            "a second close is a no-op")))))
+
+(deftest legacy-error-body-is-decoded
+  (let ((inner (%legacy-sse-app (%busy-server))))
+    (with-http-app (url (lambda (env)
+                          (let* ((text (and (eq :post (getf env :request-method))
+                                            (http-server-protocol:request-body-text env)))
+                                 (msg (and text (ignore-errors (rpc-protocol:decode-message text)))))
+                            (if (and (hash-table-p msg) (equal "tools/call" (gethash "method" msg)))
+                                (list 400 '(:content-type "application/json")
+                                      (list (rpc-protocol:encode-error-response
+                                             rpc-protocol:+invalid-params+ "bad arguments"
+                                             :id (gethash "id" msg))))
+                                (funcall inner (if text (list* :raw-body text env) env))))))
+      (let ((client (%legacy-connect url)))
+        (mcp-protocol:mcp-initialize client)
+        (ok (eq :sse (mcp-backend-streamable-http:transport-kind
+                      (mcp-protocol:mcp-client-transport client))))
+        (handler-case (progn (mcp-protocol:call-tool client "busy" nil)
+                        (ok nil "the call must fail"))
+          (error (c)
+            (ok (search "bad arguments" (princ-to-string c)) "the JSON-RPC error's message")
+            (ok (not (search "HTTP 400" (princ-to-string c))) "not the bare HTTP status")))
+        (rpc-protocol:rpc-close (mcp-protocol:mcp-client-transport client))))))
+
+(deftest next-id-is-unique-across-threads
+  (let* ((transport (mcp-backend-streamable-http:make-streamable-http-rpc-transport
+                     :url "http://127.0.0.1:1/"))
+         (lock (concurrency-protocol:make-lock :name "ids"))
+         (ids '())
+         (threads (loop repeat 8
+                        collect (concurrency-protocol:make-thread
+                                 (lambda ()
+                                   (let ((mine (loop repeat 2000
+                                                     collect (mcp-backend-streamable-http::%next-id transport))))
+                                     (concurrency-protocol:with-lock (lock)
+                                       (setf ids (nconc mine ids)))))))))
+    (mapc #'concurrency-protocol:join-thread threads)
+    (ok (= 16000 (length (remove-duplicates ids))) "no id handed out twice")
+    (ok (= 16000 (reduce #'max ids)))))

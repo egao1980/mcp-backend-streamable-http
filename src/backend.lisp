@@ -651,6 +651,38 @@ goes through %HANDLE-SSE-BODY."
                                      (and (plusp (length text)) text))
                     :code rpc-protocol:+internal-error+)))))))
 
+;;; 0.8.0 (#11) contract stubs: the GET stream and the transport kind. The
+;;; team-solve run replaces them; see .team-solve/task.md and the brief.
+
+(defclass server-stream ()
+  ()
+  (:documentation "A client's open GET stream (OPEN-SERVER-STREAM): the server's
+messages outside a request, routed to the client's handlers by a reader thread."))
+
+(defun open-server-stream (client)
+  "GET the MCP endpoint of CLIENT (an MCP-CLIENT on this backend) for the
+server's messages outside a request. → a SERVER-STREAM, or NIL when the server
+answers 405 (it offers none)."
+  (declare (ignore client))
+  (error "open-server-stream: not implemented yet (#11)"))
+
+(defun close-server-stream (stream)
+  "Close STREAM and stop its reader; does not wait for the server. A no-op when
+already closed."
+  (declare (ignore stream))
+  (error "close-server-stream: not implemented yet (#11)"))
+
+(defun server-stream-open-p (stream)
+  "True while STREAM's reader runs."
+  (declare (ignore stream))
+  (error "server-stream-open-p: not implemented yet (#11)"))
+
+(defun transport-kind (transport)
+  "The wire TRANSPORT speaks: :STREAMABLE-HTTP, or :SSE (the 2024-11-05 HTTP+SSE
+transport) once a probe found a legacy server."
+  (declare (ignore transport))
+  (error "transport-kind: not implemented yet (#11)"))
+
 (defmethod rpc-protocol:backend-rpc-call
     ((transport streamable-http-rpc-transport) method params &key timeout id)
   (%post transport method params

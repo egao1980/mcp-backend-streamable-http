@@ -16,6 +16,11 @@
            #:mcp-transport-unsupported-url
            #:mcp-transport-unsupported-transport
            #:mcp-transport-unsupported-status
-           #:bearer-authenticator))
+           #:bearer-authenticator
+           #:server-stream
+           #:open-server-stream
+           #:close-server-stream
+           #:server-stream-open-p
+           #:transport-kind))
 
 (in-package #:mcp-backend-streamable-http)

@@ -38,7 +38,8 @@
                ;; 0.5.1
                (:file "shared-test")
                (:file "auth-test")
-               (:file "serve-test"))
+               (:file "serve-test")
+               (:file "stream-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

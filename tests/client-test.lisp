@@ -248,20 +248,6 @@ data: /messages?session=1
 "))
         '(405 (:content-type "text/plain" :allow "GET") ("Method Not Allowed")))))
 
-(deftest legacy-405-is-transport-unsupported
-  (with-loopback (backend (%legacy-app))
-    (declare (ignorable backend))
-    (let ((client (%connect)))
-      (handler-case (progn (mcp-protocol:mcp-initialize client)
-                           (ok nil "initialize must fail"))
-        (mcp-backend-streamable-http:mcp-transport-unsupported (c)
-          (ok t "a distinct condition")
-          (ok (typep c 'mcp-protocol:mcp-error) "an MCP-ERROR")
-          (ok (eql 405 (mcp-backend-streamable-http:mcp-transport-unsupported-status c)))
-          (ok (eq :sse (mcp-backend-streamable-http:mcp-transport-unsupported-transport c)))
-          (ok (equal "http://mcp.test/mcp" (mcp-backend-streamable-http:mcp-transport-unsupported-url c)))
-          (ok (search "legacy HTTP+SSE" (princ-to-string c))))))))
-
 (deftest legacy-endpoint-event-is-transport-unsupported
   (with-loopback (backend (lambda (env)
                             (declare (ignore env))

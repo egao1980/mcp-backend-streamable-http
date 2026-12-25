@@ -241,7 +241,10 @@ function → the POST request URIs seen, oldest first."
                 (let ((write (funcall responder '(200 (:content-type "text/event-stream"
                                                        :cache-control "no-cache")))))
                   (funcall write (sse-protocol:encode-sse-event
-                                  (sse-protocol:make-sse-event :event "endpoint" :data endpoint)))
+                                  (sse-protocol:make-sse-event :event "endpoint"
+                                                               :data (if (functionp endpoint)
+                                                                         (funcall endpoint)
+                                                                         endpoint))))
                   (loop with deadline = (+ (get-internal-real-time)
                                            (* 10 internal-time-units-per-second))
                         while (< (get-internal-real-time) deadline)
@@ -357,3 +360,60 @@ function → the POST request URIs seen, oldest first."
       (mcp-protocol:mcp-initialize client)
       (ok (eq :streamable-http (mcp-backend-streamable-http:transport-kind
                                 (mcp-protocol:mcp-client-transport client)))))))
+
+;;; 0.8.1 (#30): the endpoint must be on the stream's origin (2024-11-05 spec).
+;;; Another origin is refused before any POST, so the caller's headers
+;;; (Authorization included) never reach it.
+
+(defun %recording-app ()
+  "An app that records every request it gets (method, URI, Authorization) and
+answers 202. → (values app seen), SEEN a function → the records, oldest first."
+  (let ((seen '()) (lock (concurrency-protocol:make-lock :name "recording")))
+    (values (lambda (env)
+              (concurrency-protocol:with-lock (lock)
+                (push (list (getf env :request-method) (getf env :request-uri)
+                            (gethash "authorization" (getf env :headers)))
+                      seen))
+              '(202 () ("")))
+            (lambda () (concurrency-protocol:with-lock (lock) (reverse seen))))))
+
+(deftest-parametrize legacy-cross-origin-endpoint-is-refused
+    ((make-endpoint) :ids ("another-port" "protocol-relative")
+     ((lambda (other-url) (format nil "~amessages?sessionId=abc" other-url)))
+     ((lambda (other-url)
+        (format nil "//~a/messages" (subseq other-url 7 (1- (length other-url)))))))
+  (multiple-value-bind (other seen) (%recording-app)
+    (with-http-app (other-url other)
+      (let ((endpoint (funcall make-endpoint other-url)))
+        (with-http-app (url (%legacy-sse-app (%busy-server) :endpoint endpoint))
+          (let ((client (%legacy-connect url :headers '(("Authorization" . "Bearer s3cret")))))
+            (handler-case (progn (mcp-protocol:mcp-initialize client)
+                            (ok nil "initialize must fail"))
+              (mcp-backend-streamable-http:mcp-cross-origin-endpoint (c)
+                (ok (typep c 'mcp-protocol:mcp-error))
+                (ok (equal url (mcp-backend-streamable-http:mcp-cross-origin-endpoint-url c)))
+                (ok (equal (format nil "~amessages~:[~;?sessionId=abc~]" other-url
+                                   (search "sessionId" endpoint))
+                           (mcp-backend-streamable-http:mcp-cross-origin-endpoint-endpoint c))
+                    "the resolved endpoint is named")
+                (ok (not (search "s3cret" (princ-to-string c))) "no token in the report")))
+            (ok (null (funcall seen)) "the other origin got no request")
+            (ok (eq :streamable-http (mcp-backend-streamable-http:transport-kind
+                                      (mcp-protocol:mcp-client-transport client)))
+                "the transport did not switch")))))))
+
+(deftest legacy-same-origin-absolute-endpoint-is-used
+  (let ((port-url nil))
+    (multiple-value-bind (app posts)
+        (%legacy-sse-app (%busy-server)
+                         :endpoint (lambda () (format nil "~amessages?sessionId=abc"
+                                                      (string-upcase port-url :end 4))))
+      (with-http-app (url app)
+        (setf port-url url)
+        (let ((client (%legacy-connect url)))
+          (mcp-protocol:mcp-initialize client)
+          (ok (eq :sse (mcp-backend-streamable-http:transport-kind
+                        (mcp-protocol:mcp-client-transport client))))
+          (ok (equal "done" (%tool-text (mcp-protocol:call-tool client "busy" nil))))
+          (ok (every (lambda (uri) (equal "/messages?sessionId=abc" uri)) (funcall posts)))
+          (rpc-protocol:rpc-close (mcp-protocol:mcp-client-transport client)))))))

@@ -1,5 +1,5 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.8.0"
+  :version "0.8.1"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / SSE read as it arrives): caller headers, the server's notifications and requests routed to the client while a stream is open, the GET stream (OPEN-SERVER-STREAM), legacy HTTP+SSE (2024-11-05) servers spoken after a probe"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -21,7 +21,9 @@
                (:version "http-protocol" "0.13.0")
                ;; 0.8.0 (#11): *EVENT-BACKEND* carried into the reader thread.
                "event-protocol"
-               (:version "http-server-protocol" "0.10.0") "babel")
+               (:version "http-server-protocol" "0.10.0") "babel"
+               ;; 0.8.1 (#30): the endpoint's origin (http-protocol already loads it).
+               "quri")
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"

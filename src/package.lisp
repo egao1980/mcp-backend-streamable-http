@@ -21,6 +21,9 @@
            #:open-server-stream
            #:close-server-stream
            #:server-stream-open-p
-           #:transport-kind))
+           #:transport-kind
+           #:mcp-cross-origin-endpoint
+           #:mcp-cross-origin-endpoint-url
+           #:mcp-cross-origin-endpoint-endpoint))
 
 (in-package #:mcp-backend-streamable-http)

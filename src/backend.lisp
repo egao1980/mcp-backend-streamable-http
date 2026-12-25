@@ -56,6 +56,18 @@
   (:documentation "The server at URL answered as a legacy HTTP+SSE (2024-11-05)
 server, not a streamable HTTP one."))
 
+(define-condition mcp-cross-origin-endpoint (mcp-protocol:mcp-error)
+  ((url :initarg :url :reader mcp-cross-origin-endpoint-url)
+   (endpoint :initarg :endpoint :reader mcp-cross-origin-endpoint-endpoint))
+  (:default-initargs :code nil)
+  (:report (lambda (c s)
+             (format s "~a: the legacy HTTP+SSE endpoint ~a is on another origin; refused"
+                     (mcp-cross-origin-endpoint-url c)
+                     (mcp-cross-origin-endpoint-endpoint c))))
+  (:documentation "0.8.1 (#30): a 2024-11-05 server's `endpoint` event named ENDPOINT,
+whose origin (scheme, host, port) differs from the stream's URL. Nothing is
+POSTed there: the caller's headers would go with it."))
+
 (defclass streamable-http-mcp-backend (mcp-protocol:mcp-backend) ())
 
 (defun make-streamable-http-mcp-backend ()
@@ -929,6 +941,16 @@ transport, found by a probe after a 405 / 404 before the first success)."
    (make-instance 'http-protocol:http-client :base-url (princ-to-string url))
    (http-protocol:make-http-request :method :post :url (string-trim '(#\Space #\Tab #\Return #\Newline) data))))
 
+(defun %same-origin-p (a b)
+  "True when URLs A and B share scheme, host (any case) and port (the scheme's
+default when absent)."
+  (let ((a (quri:uri a)) (b (quri:uri b)))
+    (and (quri:uri-scheme a)
+         (string-equal (quri:uri-scheme a) (quri:uri-scheme b))
+         (quri:uri-host a)
+         (string-equal (quri:uri-host a) (quri:uri-host b))
+         (eql (quri:uri-port a) (quri:uri-port b)))))
+
 (defun %probe-legacy (transport timeout)
   "GET TRANSPORT's URL as a 2024-11-05 server's event stream. → T when its first
 event is `endpoint` and the transport now speaks :SSE, else NIL (the stream closed)."
@@ -940,6 +962,13 @@ event is `endpoint` and the transport now speaks :SSE, else NIL (the stream clos
         (cond
           ((and data (plusp (length data)))
            (let ((endpoint (%resolve-endpoint (transport-url transport) data)))
+             ;; 0.8.1 (#30): the spec puts the endpoint on the stream's origin; another
+             ;; origin would get the caller's headers (Authorization included).
+             (unless (%same-origin-p (transport-url transport) endpoint)
+               (close-server-stream stream)
+               (error 'mcp-cross-origin-endpoint
+                      :url (transport-url transport) :endpoint endpoint
+                      :message "the legacy HTTP+SSE endpoint is on another origin"))
              (unless (concurrency-protocol:with-lock ((%transport-lock transport))
                        (unless (eq :sse (%transport-kind transport))
                          (setf (%transport-endpoint transport) endpoint

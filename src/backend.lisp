@@ -25,20 +25,24 @@
 ;;;   handlers, which it takes as for mcp-backend-stdio: :ROOTS
 ;;;   :SAMPLING-HANDLER :ELICITATION-HANDLER :LOG-HANDLER :PROGRESS-HANDLER
 ;;;   :ON-TOOLS-CHANGED :NOTIFICATION-HOOK). Errors in a notification handler
-;;;   are dropped. The body is read whole before it is handled, so a server
-;;;   that waits for the answer to its request before it ends the stream is
-;;;   not served; there is no GET stream (notifications outside a request do
-;;;   not arrive).
+;;;   are dropped.
+;;;
+;;; 0.8.0 (#11). Every POST asks for :WANT-STREAM T; a streamed SSE body is
+;;;   routed as it arrives (a server request is answered while the stream is
+;;;   open) and closed at the call's response. A whole body (string, octets) is
+;;;   read whole as before. OPEN-SERVER-STREAM GETs the endpoint for the
+;;;   server's messages outside a request (a reader thread, CLOSE-SERVER-STREAM).
 ;;;
 ;;; Legacy HTTP+SSE (2024-11-05: a GET event stream that names a POST
-;;;   endpoint). Before the first successful response, an answer that shows
-;;;   that transport signals MCP-TRANSPORT-UNSUPPORTED (an MCP-PROTOCOL:MCP-ERROR,
-;;;   so MCP-INITIALIZE's discover fallback and %RPC-CALL pass it through
-;;;   unchanged): HTTP 405 (the endpoint exists but takes no POST: the legacy
-;;;   GET stream), or a 2xx SSE body whose first event is "endpoint". Readers:
-;;;   MCP-TRANSPORT-UNSUPPORTED-URL, -TRANSPORT (:SSE), -STATUS. A host reports
-;;;   it per server ("transport sse is not supported yet"). Other HTTP errors
-;;;   stay RPC-ERRORs as before.
+;;;   endpoint). 0.8.0: before the first success, a POST answered 405 or 404
+;;;   → GET probe; a first `endpoint` event switches the transport to :SSE
+;;;   (TRANSPORT-KIND): POSTs go to the endpoint, responses come on the stream,
+;;;   matched by id; RPC-CLOSE closes it. MCP-TRANSPORT-UNSUPPORTED (an
+;;;   MCP-PROTOCOL:MCP-ERROR, so MCP-INITIALIZE's discover fallback and
+;;;   %RPC-CALL pass it through unchanged) remains for a 405 whose probe finds
+;;;   no endpoint, and for a 2xx POST SSE body whose first event is "endpoint".
+;;;   Readers: MCP-TRANSPORT-UNSUPPORTED-URL, -TRANSPORT (:SSE), -STATUS.
+;;;   Other HTTP errors stay RPC-ERRORs as before.
 
 (define-condition mcp-transport-unsupported (mcp-protocol:mcp-error)
   ((url :initarg :url :initform nil :reader mcp-transport-unsupported-url)
@@ -438,7 +442,19 @@ refuses as a request."
    (on-request :initarg :on-request :initform nil :accessor transport-on-request
                :documentation "(lambda (method params)) → result, for requests in an SSE response.")
    (established :initform nil :accessor transport-established
-                :documentation "True after the first 2xx response.")))
+                :documentation "True after the first 2xx response.")
+   ;; 0.8.0 (#11)
+   (kind :initform :streamable-http :accessor %transport-kind
+         :documentation ":STREAMABLE-HTTP, or :SSE once a legacy probe found an endpoint.")
+   (endpoint :initform nil :accessor %transport-endpoint
+             :documentation "The absolute POST URL of a legacy (:SSE) server.")
+   (stream :initform nil :accessor %transport-stream
+           :documentation "The legacy GET stream (a SERVER-STREAM) once :SSE.")
+   (pending :initform (make-hash-table :test 'equal) :reader %transport-pending
+            :documentation "Legacy calls waiting for their response: id → %WAITER.")
+   (lock :initform (concurrency-protocol:make-lock :name "mcp-http-transport")
+         :reader %transport-lock
+         :documentation "Guards PENDING, KIND / ENDPOINT / STREAM and each stream's BODY and ENDED.")))
 
 (defparameter +mcp-header-names+
   '("content-type" "accept" "mcp-protocol-version" "mcp-method" "mcp-name" "mcp-session-id")
@@ -474,12 +490,28 @@ the server sends in an SSE response."
                  :on-request on-request))
 
 (defun %body-string (response)
+  "RESPONSE's body as text. A streamed body is read to its end and closed."
   (let ((b (http-protocol:response-body response)))
     (cond
       ((stringp b) b)
-      ((and (vectorp b) (not (stringp b)))
+      ((streamp b)
+       (unwind-protect (%octets-to-string (http-protocol:slurp-octets b))
+         (close b)))
+      ((vectorp b)
        (%octets-to-string b))
       (t ""))))
+
+(defun %close-body (body)
+  "Close BODY when it is a stream (a :WANT-STREAM body); later data is not read."
+  (when (streamp body)
+    (close body :abort t)))
+
+(defun %body-input (body)
+  "BODY (a stream, a string or octets) as an input stream."
+  (cond ((streamp body) body)
+        ((stringp body) (make-string-input-stream body))
+        ((vectorp body) (make-string-input-stream (%octets-to-string body)))
+        (t (make-string-input-stream ""))))
 
 (defun %sse-content-type-p (content-type)
   (and (stringp content-type)
@@ -528,30 +560,66 @@ goes through %HANDLE-SSE-BODY."
                     rpc-protocol:+internal-error+ (princ-to-string c) :id id)))))
     ;; The reply's own HTTP answer (202) carries nothing for us; a failure to
     ;; deliver it must not cost the call it arrived in.
-    (ignore-errors (%post-wire transport method wire))))
+    (ignore-errors (%body-string (%post-wire transport method wire)))))
+
+(defun %event-message (event)
+  "The JSON-RPC message in EVENT's data, or NIL (no data, not JSON: dropped)."
+  (let ((data (sse-protocol:sse-event-data event)))
+    (and data (plusp (length data))
+         (ignore-errors (rpc-protocol:decode-message data)))))
+
+(defun %route-message (transport msg)
+  "Route the server's message MSG: a notification to ON-NOTIFICATION, a request
+to ON-REQUEST with its answer POSTed at once. → MSG when it is a response, else NIL."
+  (when (hash-table-p msg)
+    (multiple-value-bind (method method-p) (gethash "method" msg)
+      (cond
+        ((not (and method-p (stringp method))) msg)
+        ((nth-value 1 (gethash "id" msg))
+         (%answer-server-request transport method (gethash "params" msg) (gethash "id" msg))
+         nil)
+        (t
+         (let ((fn (transport-on-notification transport)))
+           ;; The one place a notification handler's error is dropped.
+           (when fn
+             (ignore-errors (funcall fn method (gethash "params" msg)))))
+         nil)))))
+
+(defun %response-for-p (msg id)
+  (multiple-value-bind (msg-id id-p) (gethash "id" msg)
+    (and id-p (equal msg-id id))))
 
 (defun %handle-sse-body (transport body id)
-  "Route every message of the SSE BODY in order; → the response message for ID
+  "Route every message of the SSE text BODY in order; → the response message for ID
 (or the last response when none carries ID), or NIL."
   (let ((response nil) (last-response nil))
     (dolist (ev (%sse-events body))
-      (let* ((data (sse-protocol:sse-event-data ev))
-             (msg (and data (plusp (length data)) (ignore-errors (rpc-protocol:decode-message data)))))
-        (when (hash-table-p msg)
-          (multiple-value-bind (method method-p) (gethash "method" msg)
-            (multiple-value-bind (msg-id id-p) (gethash "id" msg)
-              (cond
-                ((and method-p (stringp method) (not id-p))
-                 (let ((fn (transport-on-notification transport)))
-                   (when fn
-                     (ignore-errors (funcall fn method (gethash "params" msg))))))
-                ((and method-p (stringp method))
-                 (%answer-server-request transport method (gethash "params" msg) msg-id))
-                (t
-                 (setf last-response msg)
-                 (when (and id-p (equal msg-id id) (null response))
-                   (setf response msg)))))))))
+      (let ((msg (%route-message transport (%event-message ev))))
+        (when msg
+          (setf last-response msg)
+          (when (and (null response) (%response-for-p msg id))
+            (setf response msg)))))
     (or response last-response)))
+
+(defun %read-sse-stream (transport body id status)
+  "Route the events of the streamed SSE BODY as they arrive. → the response for
+ID as soon as it is read (later events are not waited for), else at the end the
+last other response, or NIL. The caller closes BODY."
+  (let ((reader (sse-protocol:make-sse-reader body))
+        (first t) (last-response nil))
+    (loop for event = (sse-protocol:read-sse-event reader)
+          while event
+          do (when (shiftf first nil)
+               (when (and (not (transport-established transport))
+                          (equal "endpoint" (sse-protocol:sse-event-type event)))
+                 (%unsupported transport status))
+               (setf (transport-established transport) t))
+             (let ((msg (%route-message transport (%event-message event))))
+               (when msg
+                 (when (%response-for-p msg id)
+                   (return-from %read-sse-stream msg))
+                 (setf last-response msg))))
+    last-response))
 
 (defun %param-string (params key)
   (when (hash-table-p params)
@@ -605,51 +673,345 @@ goes through %HANDLE-SSE-BODY."
            :code rpc-protocol:+internal-error+)))
 
 (defun %post-wire (transport method wire &key params timeout)
-  "POST the JSON text WIRE with the MCP and caller headers. → the response."
+  "POST the JSON text WIRE with the MCP and caller headers, to the legacy
+endpoint once there is one. → the response; its body is a stream when the
+backend streams (:WANT-STREAM T), and the caller closes it."
   (%ensure-http-backend)
-  (apply #'http:post (%ensure-url transport)
+  (apply #'http:post (or (%transport-endpoint transport) (%ensure-url transport))
          :content wire
          :headers (%mcp-headers transport method params)
+         :want-stream t
          (when timeout (list :timeout timeout))))
 
+(defun %call-result (transport method msg)
+  (let ((result (if msg
+                    (rpc-protocol-json:response-result msg)
+                    (error 'rpc-protocol:rpc-error
+                           :message (format nil "no JSON-RPC response to ~a" method)
+                           :code rpc-protocol:+internal-error+))))
+    (%maybe-store-protocol-version transport method result)
+    result))
+
 (defun %post (transport method params &key timeout id notify)
-  (let* ((body (if notify
+  (if (eq :sse (%transport-kind transport))
+      (%legacy-send transport method params :timeout timeout :id id :notify notify)
+      (%streamable-send transport method params :timeout timeout :id id :notify notify)))
+
+(defun %streamable-send (transport method params &key timeout id notify)
+  (let* ((wire (if notify
                    (rpc-protocol:encode-notification method params)
                    (rpc-protocol:encode-request method params :id id)))
-         (res (%post-wire transport method body :params params :timeout timeout))
+         (res (%post-wire transport method wire :params params :timeout timeout))
          (status (http-protocol:response-status res))
          (ctype (http-protocol:response-header res "content-type"))
-         (text (%body-string res)))
+         (body (http-protocol:response-body res)))
     (%maybe-store-session transport res)
-    (unless (transport-established transport)
-      (when (or (eql status 405)
-                (and (<= 200 status 299) (%sse-content-type-p ctype)
-                     (%legacy-endpoint-event-p (ignore-errors (%sse-events text)))))
-        (%unsupported transport status)))
+    ;; 0.8.0: a streamed SSE answer is routed as it arrives.
+    (when (and (<= 200 status 299) (streamp body))
+      (cond
+        (notify
+         (%close-body body)
+         (setf (transport-established transport) t)
+         (return-from %streamable-send t))
+        ((%sse-content-type-p ctype)
+         (let ((msg (unwind-protect (%read-sse-stream transport body id status)
+                      (%close-body body))))
+           (setf (transport-established transport) t)
+           (return-from %streamable-send (%call-result transport method msg))))))
+    (let ((text (%body-string res)))
+      (unless (transport-established transport)
+        ;; 0.8.0: 405 / 404 before the first success → probe for HTTP+SSE.
+        (when (member status '(404 405))
+          (when (%probe-legacy transport timeout)
+            (return-from %streamable-send
+              (%post transport method params :timeout timeout :id id :notify notify)))
+          (when (eql status 405)
+            (%unsupported transport status)))
+        (when (and (<= 200 status 299) (%sse-content-type-p ctype)
+                   (%legacy-endpoint-event-p (ignore-errors (%sse-events text))))
+          (%unsupported transport status)))
+      (cond
+        ((<= 200 status 299)
+         (setf (transport-established transport) t)
+         (if notify
+             t
+             (%call-result transport method
+                           (if (%sse-content-type-p ctype)
+                               (%handle-sse-body transport text id)
+                               text))))
+        (t
+         (let ((msg (ignore-errors (%decode-body text ctype))))
+           (if (and msg (hash-table-p msg) (gethash "error" msg))
+               (rpc-protocol-json:response-result msg)
+               (error 'rpc-protocol:rpc-error
+                      :message (format nil "HTTP ~a~@[ ~a~]" status
+                                       (and (plusp (length text)) text))
+                      :code rpc-protocol:+internal-error+))))))))
+
+;;; 0.8.0 (#11): the GET stream and legacy HTTP+SSE. A SERVER-STREAM is a GET
+;;; event stream read by its own thread (concurrency-protocol); its events are
+;;; routed like a POST stream's, and on a legacy (:SSE) transport the responses
+;;; on it wake the call waiting for their id (%WAITER in the PENDING table).
+;;; The reader thread gets the opener's HTTP client context as bindings;
+;;; closing the body gives it EOF, so no thread is ever killed.
+
+(defun %thread-bindings ()
+  "The opener's HTTP client context, for a thread that POSTs on its behalf.
+Never the event loop itself: a loop is run by one thread."
+  (list (cons 'http-protocol:*http-backend* http-protocol:*http-backend*)
+        (cons 'http-protocol:*http-client* http-protocol:*http-client*)
+        (cons 'event-protocol:*event-backend* event-protocol:*event-backend*)))
+
+(defstruct (%waiter (:constructor %make-waiter ()))
+  (semaphore (concurrency-protocol:make-semaphore :name "mcp-http-sse-response"))
+  (message nil))
+
+(defclass server-stream ()
+  ((transport :initarg :transport :reader %stream-transport)
+   (body :initarg :body :initform nil
+         :documentation "The GET body (an input stream); NIL once a closer or the reader's end took it.")
+   (legacy :initarg :legacy :initform nil
+           :documentation "True for a legacy probe: the first event is looked at for `endpoint`.")
+   (first :initform t)
+   (endpoint-data :initform nil :documentation "Data of a first `endpoint` event.")
+   (ready :initform (concurrency-protocol:make-semaphore :name "mcp-http-stream-ready")
+          :documentation "Signalled at the first event of a legacy probe and at the end.")
+   (ended :initform nil :documentation "Set (under the transport's lock) when the reader is done.")
+   (thread :initform nil))
+  (:documentation "A client's open GET stream (OPEN-SERVER-STREAM): the server's
+messages outside a request, routed to the client's handlers by a reader thread."))
+
+(defun %stream-headers (transport)
+  (let ((headers `(("accept" . "text/event-stream")
+                   ("MCP-Protocol-Version" . ,(transport-protocol-version transport)))))
+    (when (transport-session-id transport)
+      (push (cons "Mcp-Session-Id" (transport-session-id transport)) headers))
+    (append headers (transport-headers transport))))
+
+(defun %deliver-response (transport msg)
+  "Hand the response MSG to the call waiting for its id; an unknown id is dropped."
+  (multiple-value-bind (id id-p) (gethash "id" msg)
+    (when id-p
+      (let ((waiter (concurrency-protocol:with-lock ((%transport-lock transport))
+                      (let ((w (gethash id (%transport-pending transport))))
+                        (when w
+                          (remhash id (%transport-pending transport))
+                          (setf (%waiter-message w) msg)
+                          w)))))
+        (when waiter
+          (concurrency-protocol:signal-semaphore (%waiter-semaphore waiter)))))))
+
+(defun %fail-waiters (transport stream)
+  "STREAM ended: when it is TRANSPORT's legacy stream, wake every waiting call
+with :CLOSED."
+  (let ((waiters (concurrency-protocol:with-lock ((%transport-lock transport))
+                   (when (eq stream (%transport-stream transport))
+                     (let ((ws (loop for w being the hash-values of (%transport-pending transport)
+                                     collect w)))
+                       (dolist (w ws) (setf (%waiter-message w) :closed))
+                       (clrhash (%transport-pending transport))
+                       ws)))))
+    (dolist (w waiters)
+      (concurrency-protocol:signal-semaphore (%waiter-semaphore w)))))
+
+(defun %stream-event (stream event)
+  (with-slots (transport legacy first endpoint-data ready) stream
+    (if (and legacy (shiftf first nil))
+        (progn
+          (when (equal "endpoint" (sse-protocol:sse-event-type event))
+            (setf endpoint-data (sse-protocol:sse-event-data event)))
+          (concurrency-protocol:signal-semaphore ready))
+        (let ((msg (%route-message transport (%event-message event))))
+          (when msg
+            (%deliver-response transport msg))))))
+
+(defun %stream-ended (stream)
+  (with-slots (transport body ended ready) stream
+    (%close-body (concurrency-protocol:with-lock ((%transport-lock transport))
+                   (setf ended t)
+                   (shiftf body nil)))
+    (concurrency-protocol:signal-semaphore ready)
+    (%fail-waiters transport stream)))
+
+(defun %run-stream (stream input)
+  "The reader thread: route INPUT's events until its end, then mark STREAM ended."
+  (let ((reader (sse-protocol:make-sse-reader input)))
+    (unwind-protect
+         (handler-case
+             ;; Policy for this thread (no caller can set one): an event past
+             ;; the SSE limits is dropped, the stream goes on.
+             (handler-bind ((sse-protocol:sse-parse-limit-error #'sse-protocol:skip-event))
+               (loop for event = (sse-protocol:read-sse-event reader)
+                     while event
+                     do (%stream-event stream event)))
+           ;; The connection broke, or the body was closed under the read:
+           ;; that is the stream's end.
+           ((or http-protocol:http-error stream-error) () nil))
+      (%stream-ended stream))))
+
+(defun %open-stream (transport &key legacy)
+  "GET TRANSPORT's URL for its event stream. → (values SERVER-STREAM status);
+the stream is NIL (and the body closed) unless the answer is a 2xx event stream."
+  (%ensure-http-backend)
+  (let* ((res (http:get (%ensure-url transport)
+                        :headers (%stream-headers transport)
+                        :want-stream t
+                        ;; a long-lived stream: a connect limit, no total.
+                        :timeout '(:connect 30)))
+         (status (http-protocol:response-status res))
+         (ctype (http-protocol:response-header res "content-type"))
+         (body (http-protocol:response-body res)))
     (cond
-      ((<= 200 status 299)
-       (setf (transport-established transport) t)
-       (cond
-         (notify t)
-         (t
-          (let* ((msg (if (%sse-content-type-p ctype)
-                          (%handle-sse-body transport text id)
-                          text))
-                 (result (if msg
-                             (rpc-protocol-json:response-result msg)
-                             (error 'rpc-protocol:rpc-error
-                                    :message (format nil "no JSON-RPC response to ~a" method)
-                                    :code rpc-protocol:+internal-error+))))
-            (%maybe-store-protocol-version transport method result)
-            result))))
+      ((and (<= 200 status 299) (%sse-content-type-p ctype))
+       (let* ((input (%body-input body))
+              (stream (make-instance 'server-stream :transport transport
+                                                    :legacy legacy :body input)))
+         (setf (slot-value stream 'thread)
+               (concurrency-protocol:make-thread (lambda () (%run-stream stream input))
+                                                 :name "mcp-http-server-stream"
+                                                 :initial-bindings (%thread-bindings)))
+         (values stream status)))
       (t
-       (let ((msg (ignore-errors (%decode-body text ctype))))
-         (if (and msg (hash-table-p msg) (gethash "error" msg))
-             (rpc-protocol-json:response-result msg)
-             (error 'rpc-protocol:rpc-error
-                    :message (format nil "HTTP ~a~@[ ~a~]" status
-                                     (and (plusp (length text)) text))
-                    :code rpc-protocol:+internal-error+)))))))
+       (%close-body body)
+       (values nil status)))))
+
+(defun open-server-stream (client)
+  "GET the MCP endpoint of CLIENT (an MCP-CLIENT on this backend) for the
+server's messages outside a request. → a SERVER-STREAM, or NIL when the server
+answers 405 (it offers none). Its notifications go to the client's handlers and
+its requests are answered by POST, from the stream's reader thread. On a legacy
+(:SSE) transport → the transport's own stream. Another answer → RPC-ERROR."
+  (let ((transport (mcp-protocol:mcp-client-transport client)))
+    (check-type transport streamable-http-rpc-transport)
+    (or (%transport-stream transport)
+        (multiple-value-bind (stream status) (%open-stream transport)
+          (cond (stream stream)
+                ((eql status 405) nil)
+                (t (error 'rpc-protocol:rpc-error
+                          :message (format nil "GET ~a: HTTP ~a, not an event stream"
+                                           (transport-url transport) status)
+                          :code rpc-protocol:+internal-error+)))))))
+
+(defun close-server-stream (stream)
+  "Close STREAM and stop its reader; does not wait for the server. A no-op on a
+closed stream. → STREAM."
+  (check-type stream server-stream)
+  (with-slots (transport body thread) stream
+    (let ((b (concurrency-protocol:with-lock ((%transport-lock transport))
+               (shiftf body nil))))
+      ;; The reader's blocked read returns at EOF.
+      (%close-body b)
+      (unless (eq thread (concurrency-protocol:current-thread))
+        (if b
+            (concurrency-protocol:join-thread thread)
+            ;; Another closer (or the stream's end) took the body: wait for
+            ;; the reader too; its failure is reported to the first closer.
+            (handler-case (concurrency-protocol:join-thread thread)
+              (concurrency-protocol:thread-failed () nil))))))
+  stream)
+
+(defun server-stream-open-p (stream)
+  "True while STREAM's reader runs."
+  (check-type stream server-stream)
+  (with-slots (transport ended) stream
+    (concurrency-protocol:with-lock ((%transport-lock transport))
+      (not ended))))
+
+(defun transport-kind (transport)
+  "The wire TRANSPORT speaks: :STREAMABLE-HTTP, or :SSE (the 2024-11-05 HTTP+SSE
+transport, found by a probe after a 405 / 404 before the first success)."
+  (check-type transport streamable-http-rpc-transport)
+  (%transport-kind transport))
+
+(defun %resolve-endpoint (url data)
+  "The endpoint event's DATA resolved against URL (http-protocol's base-URL merge, query kept)."
+  (http-protocol:apply-client-base-url!
+   (make-instance 'http-protocol:http-client :base-url (princ-to-string url))
+   (http-protocol:make-http-request :method :post :url (string-trim '(#\Space #\Tab #\Return #\Newline) data))))
+
+(defun %probe-legacy (transport timeout)
+  "GET TRANSPORT's URL as a 2024-11-05 server's event stream. → T when its first
+event is `endpoint` and the transport now speaks :SSE, else NIL (the stream closed)."
+  (let ((stream (%open-stream transport :legacy t)))
+    (when stream
+      (concurrency-protocol:wait-on-semaphore (slot-value stream 'ready)
+                                              :timeout (or timeout 30))
+      (let ((data (slot-value stream 'endpoint-data)))
+        (cond
+          ((and data (plusp (length data)))
+           (let ((endpoint (%resolve-endpoint (transport-url transport) data)))
+             (unless (concurrency-protocol:with-lock ((%transport-lock transport))
+                       (unless (eq :sse (%transport-kind transport))
+                         (setf (%transport-endpoint transport) endpoint
+                               (%transport-stream transport) stream
+                               (%transport-kind transport) :sse
+                               (transport-established transport) t)))
+               ;; Another call switched first: use its stream.
+               (close-server-stream stream))
+             t))
+          (t
+           (close-server-stream stream)
+           nil))))))
+
+(defun %register-waiter (transport id)
+  (let ((reason (concurrency-protocol:with-lock ((%transport-lock transport))
+                  (let ((stream (%transport-stream transport)))
+                    (cond
+                      ((or (null stream) (slot-value stream 'ended)) :closed)
+                      ((eq (slot-value stream 'thread) (concurrency-protocol:current-thread))
+                       :reader)
+                      (t (setf (gethash id (%transport-pending transport)) (%make-waiter))))))))
+    (case reason
+      (:closed
+       (error 'rpc-protocol:rpc-transport-error
+              :message "the HTTP+SSE stream is closed"
+              :code rpc-protocol:+internal-error+))
+      (:reader
+       (error 'rpc-protocol:rpc-transport-error
+              :message "a handler on the HTTP+SSE stream cannot wait for a response on it"
+              :code rpc-protocol:+internal-error+))
+      (t reason))))
+
+(defun %release-waiter (transport id)
+  "Forget the call waiting for ID. → true when it was still waiting."
+  (concurrency-protocol:with-lock ((%transport-lock transport))
+    (remhash id (%transport-pending transport))))
+
+(defun %legacy-post (transport method wire &key params timeout)
+  "POST WIRE to the legacy endpoint; its answer (202) is read and closed."
+  (let* ((res (%post-wire transport method wire :params params :timeout timeout))
+         (status (http-protocol:response-status res))
+         (text (%body-string res)))
+    (unless (<= 200 status 299)
+      (error 'rpc-protocol:rpc-error
+             :message (format nil "HTTP ~a~@[ ~a~]" status (and (plusp (length text)) text))
+             :code rpc-protocol:+internal-error+))
+    t))
+
+(defun %legacy-send (transport method params &key timeout id notify)
+  "Send METHOD on a legacy (:SSE) transport: POST to the endpoint; a request's
+response comes on the stream. TIMEOUT bounds the POST and the wait."
+  (if notify
+      (%legacy-post transport method (rpc-protocol:encode-notification method params)
+                    :params params :timeout timeout)
+      (let ((waiter (%register-waiter transport id)))
+        (unwind-protect
+             (progn
+               (%legacy-post transport method (rpc-protocol:encode-request method params :id id)
+                             :params params :timeout timeout)
+               (unless (concurrency-protocol:wait-on-semaphore (%waiter-semaphore waiter)
+                                                               :timeout timeout)
+                 (when (%release-waiter transport id)
+                   (error 'rpc-protocol:rpc-timeout
+                          :message (format nil "no response to ~a within ~a s" method timeout)
+                          :code rpc-protocol:+internal-error+)))
+               (let ((msg (%waiter-message waiter)))
+                 (when (eq msg :closed)
+                   (error 'rpc-protocol:rpc-transport-error
+                          :message (format nil "the HTTP+SSE stream ended before the response to ~a" method)
+                          :code rpc-protocol:+internal-error+))
+                 (%call-result transport method msg)))
+          (%release-waiter transport id)))))
 
 (defmethod rpc-protocol:backend-rpc-call
     ((transport streamable-http-rpc-transport) method params &key timeout id)
@@ -661,6 +1023,13 @@ goes through %HANDLE-SSE-BODY."
     ((transport streamable-http-rpc-transport) method params)
   (%post transport method params :notify t)
   t)
+
+(defmethod rpc-protocol:backend-rpc-close ((transport streamable-http-rpc-transport) &key)
+  "Close the legacy GET stream and its reader, when there is one."
+  (let ((stream (%transport-stream transport)))
+    (when stream
+      (close-server-stream stream)))
+  transport)
 
 (defmethod rpc-protocol:backend-rpc-serve
     ((transport streamable-http-rpc-transport) handler &key)

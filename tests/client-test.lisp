@@ -62,6 +62,9 @@
                                   (unless (gethash "host" table)
                                     (setf (gethash "host" table) (%url-authority (http-protocol:http-request-url request))))
                                   table)
+                       ;; 0.6.0: Content-Type as Clack puts it in the env
+                       :content-type
+                       (gethash "content-type" table)
                        :raw-body body))
       (let ((h (make-hash-table :test 'equal)))
         (loop for (k v) on plist by #'cddr do (setf (gethash (string-downcase (string k)) h) v))
@@ -225,6 +228,8 @@ answer) gets 202."
 (deftest the-app-accepts-a-client-answer
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%busy-server)))
          (res (funcall app (list :request-method :post :path-info "/"
+                                 :content-type
+                                 "application/json"
                                  :raw-body (rpc-protocol:encode-response (%obj) :id "s1")
                                  :headers (let ((h (make-hash-table :test 'equal)))
                                             (setf (gethash "host" h) "localhost")

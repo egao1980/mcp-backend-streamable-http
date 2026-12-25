@@ -321,8 +321,9 @@ refuses as a request."
    JSON-RPC notifications (no id) → 202 empty body. Server notifications sent while a
    request is handled (progress, log) precede the response as SSE message events; with
    a plain JSON response they are dropped. Request bodies:
-   HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT (limit *MAX-REQUEST-BODY-BYTES*); a body
-   error answers its status (413, 400, 415). A handler condition other than an
+   HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT with :REQUIRE-TYPE \"application/json\"
+   (limit *MAX-REQUEST-BODY-BYTES*); a Content-Type other than application/json → 415,
+   a body error answers its status (413, 400). A handler condition other than an
    RPC-ERROR or MCP-ERROR answers -32603 (RPC-PROTOCOL-JSON:ENCODE-CONDITION-RESPONSE).
    Sessions: SESSION-ID-FUNCTION (→ a visible-ASCII string, or NIL for none) names the
    session a successful initialize opens; SESSION-TIMEOUT seconds idle (NIL: never)
@@ -346,7 +347,8 @@ refuses as a request."
                              '(400 (:content-type "text/plain") ("Mcp-Session-Id required")))
                             (t (%drop-session server sessions sid)
                                '(204 () ())))))
-                  (let ((body (handler-case (http-server-protocol:request-body-text env)
+                  (let ((body (handler-case (http-server-protocol:request-body-text
+                                             env :require-type "application/json")
                                 (http-server-protocol:request-body-error (c)
                                   (return-from app
                                     (http-server-protocol:request-body-error-response c))))))

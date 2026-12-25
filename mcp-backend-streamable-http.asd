@@ -1,5 +1,5 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.5.2"
+  :version "0.6.0"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / optional SSE): caller headers, the server's SSE notifications and requests routed to the client, legacy HTTP+SSE servers reported as MCP-TRANSPORT-UNSUPPORTED"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -11,7 +11,7 @@
                (:version "rpc-protocol-json" "0.2.0")
                ;; 0.5.1 (#20): the shared Host / Origin guard.
                (:version "middleware-cors" "0.4.0")
-               "sse-protocol" "http-protocol" (:version "http-server-protocol" "0.8.0") "babel")
+               "sse-protocol" "http-protocol" (:version "http-server-protocol" "0.10.0") "babel")
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"

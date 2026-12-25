@@ -52,17 +52,6 @@
   (:documentation "The server at URL answered as a legacy HTTP+SSE (2024-11-05)
 server, not a streamable HTTP one."))
 
-(define-condition mcp-http-server-required (mcp-protocol:mcp-error)
-  ((system :initarg :system :initform "http-server-backend-hunchentoot"
-           :reader mcp-http-server-required-system))
-  (:default-initargs :code nil)
-  (:report (lambda (c s)
-             (format s "No HTTP server backend is loaded. Install and load ~A, or load the MCP-BACKEND-STREAMABLE-HTTP/HUNCHENTOOT system."
-                     (mcp-http-server-required-system c))))
-  (:documentation "BACKEND-MCP-SERVE needs an HTTP server backend; none is
-loaded. The system in SYSTEM supplies it (the /HUNCHENTOOT subsystem loads that
-with this backend)."))
-
 (defclass streamable-http-mcp-backend (mcp-protocol:mcp-backend) ())
 
 (defun make-streamable-http-mcp-backend ()
@@ -431,13 +420,6 @@ refuses as a request."
          '(405 (:content-type "text/plain" :allow "POST, DELETE") ("POST only")))
         (t (funcall guarded env))))))
 
-(defun %ensure-http-server ()
-  "The HTTP server backend bound in HTTP-SERVER-PROTOCOL, or a typed error
-naming the system a caller can install/load to get one."
-  (or http-server-protocol:*http-server-backend*
-      (error 'mcp-http-server-required
-             :system "http-server-backend-hunchentoot")))
-
 (defclass streamable-http-rpc-transport (rpc-protocol:rpc-transport)
   ((url :initarg :url :initform nil :accessor transport-url)
    (protocol-version :initarg :protocol-version
@@ -732,14 +714,17 @@ goes through %HANDLE-SSE-BODY."
      &key (host "127.0.0.1") (port 8080) (path "/")
        allowed-origins allowed-hosts authenticate
        (session-id-function #'%default-session-id) (session-timeout 3600))
-  "Serve SERVER over HTTP (MAKE-MCP-APP; its keys pass through, :AUTHENTICATE too)."
-  (%ensure-http-server)
+  "Serve SERVER over HTTP (MAKE-MCP-APP; its keys pass through, :AUTHENTICATE too).
+   On HTTP-SERVER-PROTOCOL:*HTTP-SERVER-BACKEND*, or http-server-backend-async
+   when that is NIL (0.7.0). → the HTTP-SERVER-PROTOCOL server (SERVER-PORT, STOP)."
   (http-server-protocol:serve (make-mcp-app server :path path
                                                    :allowed-origins allowed-origins
                                                    :allowed-hosts allowed-hosts
                                                    :authenticate authenticate
                                                    :session-id-function session-id-function
                                                    :session-timeout session-timeout)
-                              :host host :port port))
+                              :host host :port port
+                              :backend (or http-server-protocol:*http-server-backend*
+                                           (http-server-backend-async:make-async-backend))))
 
 (use-streamable-http-mcp-backend)

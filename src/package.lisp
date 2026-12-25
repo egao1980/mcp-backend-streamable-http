@@ -16,8 +16,6 @@
            #:mcp-transport-unsupported-url
            #:mcp-transport-unsupported-transport
            #:mcp-transport-unsupported-status
-           #:mcp-http-server-required
-           #:mcp-http-server-required-system
            #:bearer-authenticator))
 
 (in-package #:mcp-backend-streamable-http)

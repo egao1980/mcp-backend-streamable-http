@@ -514,3 +514,69 @@ fails (the client closed the body), then signals CLOSED."
     (mapc #'concurrency-protocol:join-thread threads)
     (ok (= 16000 (length (remove-duplicates ids))) "no id handed out twice")
     (ok (= 16000 (reduce #'max ids)))))
+
+;;; 0.9.0 (#37): the client's session over real sockets.
+
+(defun %recording-session-app (seen &optional (server (%busy-server)))
+  "MAKE-MCP-APP with ids s-1, s-2, …; (funcall SEEN method session-id) per request."
+  (let ((app (%session-app server)))
+    (lambda (env)
+      (funcall seen (getf env :request-method)
+               (gethash "mcp-session-id" (getf env :headers)))
+      (funcall app env))))
+
+(deftest a-dead-session-is-replaced-by-initialize
+  (let ((app (%session-app (%busy-server))))
+    (with-http-app (url app)
+      (let* ((client (%legacy-connect url :era :legacy))
+             (transport (mcp-protocol:mcp-client-transport client)))
+        (mcp-protocol:mcp-initialize client)
+        (ok (equal "s-1" (mcp-backend-streamable-http:transport-session-id transport)))
+        (http:delete url :headers '(("Mcp-Session-Id" . "s-1")))
+        (ok (handler-case (progn (mcp-protocol:list-tools client) nil)
+              (mcp-protocol:mcp-error (c) (search "404" (princ-to-string c))))
+            "the call in the dead session still signals")
+        (ok (null (mcp-backend-streamable-http:transport-session-id transport))
+            "and the id is forgotten")
+        (mcp-protocol:mcp-initialize client)
+        (ok (equal "s-2" (mcp-backend-streamable-http:transport-session-id transport)))
+        (ok (= 1 (length (mcp-protocol:list-tools client))))))))
+
+(deftest initialize-never-names-a-session
+  (let ((seen '()))
+    (with-http-app (url (%recording-session-app (lambda (m sid) (push (list m sid) seen))))
+      (let ((client (%legacy-connect url :era :legacy)))
+        (mcp-protocol:mcp-initialize client)
+        (setf seen '())
+        (mcp-protocol:mcp-initialize client)
+        (ok (equal '(:post nil) (first (last seen))))
+        (ok (equal "s-2" (mcp-backend-streamable-http:transport-session-id
+                          (mcp-protocol:mcp-client-transport client))))))))
+
+(deftest rpc-close-ends-the-session-on-the-server
+  (let ((seen '()))
+    (with-http-app (url (%recording-session-app (lambda (m sid) (push (list m sid) seen))))
+      (let* ((client (%legacy-connect url :era :legacy))
+             (transport (mcp-protocol:mcp-client-transport client)))
+        (mcp-protocol:mcp-initialize client)
+        (rpc-protocol:rpc-close transport)
+        (rpc-protocol:rpc-close transport)
+        (ok (equal '((:delete "s-1")) (remove :delete seen :key #'first :test-not #'eq))
+            "one DELETE")
+        (ok (eql 404 (http-protocol:response-status
+                      (http:post url :content (%discover-body)
+                                     :headers '(("Content-Type" . "application/json")
+                                                ("Mcp-Session-Id" . "s-1")))))
+            "the old id is gone")))))
+
+(deftest rpc-close-ignores-a-refused-delete
+  (with-loopback (backend (let ((app (%session-app (%busy-server) :allowed-hosts '("mcp.test"))))
+                            (lambda (env)
+                              (if (eq :delete (getf env :request-method))
+                                  '(405 () ("no"))
+                                  (funcall app env)))))
+    (let* ((client (%connect :era :legacy))
+           (transport (mcp-protocol:mcp-client-transport client)))
+      (mcp-protocol:mcp-initialize client)
+      (ok (eq transport (rpc-protocol:rpc-close transport)))
+      (ok (eq :delete (getf (first (loopback-requests backend)) :method))))))

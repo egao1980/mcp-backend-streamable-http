@@ -666,17 +666,29 @@ last other response, or NIL. The caller closes BODY."
                    ("MCP-Protocol-Version" . ,(transport-protocol-version transport))
                    ("Mcp-Method" . ,method)
                    ("Mcp-Name" . ,(%mcp-name-for method params
-                                                 (transport-mcp-name transport))))))
-    (when (transport-session-id transport)
-      (push (cons "Mcp-Session-Id" (transport-session-id transport)) headers))
+                                                 (transport-mcp-name transport)))))
+        (sid (transport-session-id transport)))
+    ;; 0.9.0 (#37): INITIALIZE opens a session, so it never names one.
+    (when (and sid (string/= method "initialize"))
+      (push (cons "Mcp-Session-Id" sid) headers))
     ;; 0.4.0: the caller's headers after the MCP ones (none of them an MCP header).
     (append headers (transport-headers transport))))
 
-(defun %maybe-store-session (transport response)
-  (let ((sid (http-protocol:response-header response "mcp-session-id")))
-    (when (and sid (stringp sid) (plusp (length sid)))
-      (setf (transport-session-id transport) sid)))
-  transport)
+(defun %store-session (transport method response)
+  "Take the session id of RESPONSE, a 2xx answer to METHOD. INITIALIZE replaces the
+old id, also with none (a stateless server)."
+  (let* ((sid (http-protocol:response-header response "mcp-session-id"))
+         (sid-p (and (stringp sid) (plusp (length sid)))))
+    (when (or sid-p (string= method "initialize"))
+      (concurrency-protocol:with-lock ((%transport-lock transport))
+        (setf (transport-session-id transport) (and sid-p sid))))))
+
+(defun %forget-session (transport sid)
+  "0.9.0 (#37): the server no longer knows session SID, so TRANSPORT stops sending
+it, unless another call has opened a new one meanwhile."
+  (concurrency-protocol:with-lock ((%transport-lock transport))
+    (when (and sid (equal sid (transport-session-id transport)))
+      (setf (transport-session-id transport) nil))))
 
 (defun %maybe-store-protocol-version (transport method result)
   (when (and (hash-table-p result)
@@ -723,6 +735,14 @@ backend streams (:WANT-STREAM T), and the caller closes it."
       (%legacy-send transport method params :timeout timeout :id id :notify notify)
       (%streamable-send transport method params :timeout timeout :id id :notify notify)))
 
+(defun %method-not-found-body-p (text content-type)
+  "True when TEXT is a JSON-RPC -32601 error: a 404 that is about the method, not
+about the session or the URL."
+  (let* ((msg (ignore-errors (%decode-body text content-type)))
+         (err (and (hash-table-p msg) (gethash "error" msg))))
+    (and (hash-table-p err)
+         (eql rpc-protocol:+method-not-found+ (gethash "code" err)))))
+
 (defun %http-error (status text content-type)
   "Signal the error of a non-2xx answer: the JSON-RPC error of its body when it
 is one, else RPC-ERROR \"HTTP <status> <body>\"."
@@ -738,11 +758,13 @@ is one, else RPC-ERROR \"HTTP <status> <body>\"."
   (let* ((wire (if notify
                    (rpc-protocol:encode-notification method params)
                    (rpc-protocol:encode-request method params :id id)))
+         (sid (transport-session-id transport))
          (res (%post-wire transport method wire :params params :timeout timeout))
          (status (http-protocol:response-status res))
          (ctype (http-protocol:response-header res "content-type"))
          (body (http-protocol:response-body res)))
-    (%maybe-store-session transport res)
+    (when (<= 200 status 299)
+      (%store-session transport method res))
     ;; 0.8.0: a streamed SSE answer is routed as it arrives.
     (when (and (<= 200 status 299) (streamp body))
       (cond
@@ -756,6 +778,8 @@ is one, else RPC-ERROR \"HTTP <status> <body>\"."
            (setf (transport-established transport) t)
            (return-from %streamable-send (%call-result transport method msg))))))
     (let ((text (%body-string res)))
+      (when (and (eql status 404) (not (%method-not-found-body-p text ctype)))
+        (%forget-session transport sid))
       (unless (transport-established transport)
         ;; 0.8.0: 405 / 404 before the first success → probe for HTTP+SSE.
         (when (member status '(404 405))
@@ -894,7 +918,8 @@ Another error ends it too and is kept for CLOSE-SERVER-STREAM (0.8.1)."
   "GET TRANSPORT's URL for its event stream. → (values SERVER-STREAM status);
 the stream is NIL (and the body closed) unless the answer is a 2xx event stream."
   (%ensure-http-backend)
-  (let* ((res (http:get (%ensure-url transport)
+  (let* ((sid (transport-session-id transport))
+         (res (http:get (%ensure-url transport)
                         :headers (%stream-headers transport)
                         :want-stream t
                         ;; a long-lived stream: a connect limit, no total.
@@ -913,6 +938,8 @@ the stream is NIL (and the body closed) unless the answer is a 2xx event stream.
            (unless started (%close-body input)))
          (values stream status)))
       (t
+       (when (eql status 404)
+         (%forget-session transport sid))
        (%close-body body)
        (values nil status)))))
 
@@ -1088,8 +1115,25 @@ response comes on the stream. TIMEOUT bounds the POST and the wait."
   (%post transport method params :notify t)
   t)
 
+(defparameter +end-session-timeout+ 10
+  "Seconds RPC-CLOSE waits for the DELETE of its session.")
+
+(defun %end-session (transport)
+  "DELETE TRANSPORT's session on the server, when there is one (0.9.0, #37). Best
+effort: a server may refuse (405) or be gone, and the session then times out."
+  (let ((sid (transport-session-id transport)))
+    (when sid
+      (ignore-errors
+        (%ensure-http-backend)
+        (http:delete (%ensure-url transport)
+                     :headers (%stream-headers transport)
+                     :timeout +end-session-timeout+))
+      (%forget-session transport sid))))
+
 (defmethod rpc-protocol:backend-rpc-close ((transport streamable-http-rpc-transport) &key)
-  "Close the legacy GET stream and its reader, when there is one."
+  "End the session on the server (a DELETE, 0.9.0) and close the legacy GET stream
+and its reader, when there is one. A no-op the second time."
+  (%end-session transport)
   (let ((stream (%transport-stream transport)))
     (when stream
       (close-server-stream stream)))

@@ -65,9 +65,15 @@ Server MUST-gaps:
   (unwind-protect (… work …)
     (when stream (mcp-backend-streamable-http:close-server-stream stream))))
 
-;; legacy server: same calls; close the transport when done
+;; done: end the session (and a legacy server's stream)
 (rpc-protocol:rpc-close (mcp-protocol:mcp-client-transport client))
 ```
+
+## Client sessions (0.9.0)
+
+- A 404 to a request that carried `Mcp-Session-Id` signals as before and forgets the id: `(mcp-protocol:mcp-initialize client)` on the same client opens a new session, its handlers kept. `initialize` never carries an id.
+- `(rpc-protocol:rpc-close transport)` ends the session on the server with a DELETE (10 s at most; a refusal or a network error is ignored), then closes the legacy stream if there is one. Close a client when done, or its session stays until the server's idle timeout.
+- A handler for a server request (sampling, elicitation) that signals an `rpc-error` answers with it; any other error answers "internal error", its text kept on the host.
 
 ## Server: Host, Origin, sessions (0.5.0)
 

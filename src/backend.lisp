@@ -341,38 +341,94 @@ stays on the server (0.5.0, #17)."
   "DATA (an encoded JSON-RPC message) as the text of one SSE message event."
   (sse-protocol:encode-sse-event (sse-protocol:make-sse-event :event "message" :data data)))
 
-(defun %run-method (server env method params id id-present)
-  "Dispatch METHOD → (values RESPONSE OK-P)."
-  (let ((sse (and id-present (%wants-sse env)))
-        (notes '()))
+;;; 0.9.0 (#38): the event stream of one answer. With a RESPONDER (Clack's delayed
+;;; response) the first notification sends the 200 and each one goes out as it is
+;;; sent; without one they are kept for the list body. A client that went away does
+;;; not stop the method: what it sends then is dropped.
+
+(defparameter +sse-headers+
+  '(:content-type "text/event-stream; charset=utf-8"
+    :cache-control "no-cache"
+    :x-accel-buffering "no"))
+
+(defstruct (%event-stream (:conc-name %events-) (:constructor %make-event-stream (responder)))
+  responder
+  (writer nil)                          ; the open streamed body
+  (closed nil)                          ; the answer is complete, or the client gone
+  (kept '())                            ; newest first, without a responder
+  ;; A tool's worker thread may notify too.
+  (lock (concurrency-protocol:make-lock :name "mcp-http-answer")))
+
+(defun %write-event (events data)
+  "Send DATA on the streamed body of EVENTS, opened when it is not yet. Call with
+the lock held."
+  (handler-case
+      (progn
+        (unless (%events-writer events)
+          (setf (%events-writer events)
+                (funcall (%events-responder events) (list 200 +sse-headers+))))
+        (funcall (%events-writer events) (%sse-event data)))
+    (error () (setf (%events-closed events) t))))
+
+(defun %send-event (events data)
+  "The notification DATA (encoded) of a running method."
+  (concurrency-protocol:with-lock ((%events-lock events))
+    (cond ((%events-closed events) nil)
+          ((%events-responder events) (%write-event events data))
+          (t (push data (%events-kept events))))))
+
+(defun %sse-answer (messages)
+  (list 200 +sse-headers+ (mapcar #'%sse-event messages)))
+
+(defun %finish-events (events message)
+  "End EVENTS with the response MESSAGE. → true when notifications went before
+it: then the second value is the Clack response, NIL when it is already sent."
+  (concurrency-protocol:with-lock ((%events-lock events))
+    (let ((open (or (%events-writer events) (%events-closed events)))
+          (kept (%events-kept events)))
+      (when (and open (not (%events-closed events)))
+        (%write-event events message))
+      (setf (%events-closed events) t)
+      (when (%events-writer events)
+        ;; the client may be gone
+        (ignore-errors (funcall (%events-writer events) "" :close t)))
+      (values (or open kept)
+              (and (not open) kept (%sse-answer (reverse (cons message kept))))))))
+
+(defun %run-method (server env method params id id-present &optional responder)
+  "Dispatch METHOD → (values RESPONSE OK-P). RESPONSE is NIL when it went out
+through RESPONDER, event by event."
+  (let* ((sse (and id-present (%wants-sse env)))
+         (events (and sse (%make-event-stream responder))))
     (multiple-value-bind (message error-code)
         (handler-case
             (let ((mcp-protocol:*mcp-notifier*
                     (lambda (note-method note-params)
-                      (when sse
-                        (push (rpc-protocol:encode-notification note-method note-params)
-                              notes)))))
+                      (when events
+                        (%send-event events (rpc-protocol:encode-notification
+                                             note-method note-params))))))
               (rpc-protocol:encode-response
                (mcp-protocol:dispatch-mcp-method server method params) :id id))
           (error (c) (%condition-response c (if id-present id :omit))))
-      (values
-       (cond
-         ((not id-present)
-          (if error-code
-              (%json-answer 400 message)
-              '(202 () (""))))
-         ((or notes (and sse (null error-code)))
-          (list 200
-                '(:content-type "text/event-stream; charset=utf-8"
-                  :cache-control "no-cache")
-                (mapcar #'%sse-event (reverse (cons message notes)))))
-         (t
-          (%json-answer (%error-status error-code (%modern-request-p env method params))
-                        message)))
-       (null error-code)))))
+      (multiple-value-bind (notified response)
+          (and events (%finish-events events message))
+        (values
+         (cond
+           (notified response)
+           ((not id-present)
+            (if error-code
+                (%json-answer 400 message)
+                '(202 () (""))))
+           ((and sse (null error-code))
+            (%sse-answer (list message)))
+           (t
+            (%json-answer (%error-status error-code (%modern-request-p env method params))
+                          message)))
+         (null error-code))))))
 
-(defun %answer-message (server env msg sid sessions)
-  "The response to request object MSG, in session SID (or a new or one-off one)."
+(defun %answer-message (server env msg sid sessions &optional responder)
+  "The response to request object MSG, in session SID (or a new or one-off one);
+NIL when it went out through RESPONDER (%RUN-METHOD)."
   (let* ((method (gethash "method" msg))
          (raw-params (gethash "params" msg))
          (params (if (hash-table-p raw-params) raw-params (mcp-protocol:json-object)))
@@ -381,10 +437,10 @@ stays on the server (0.5.0, #17)."
     (let ((mismatch (%check-mcp-headers env method params id id-present)))
       (when mismatch
         (return-from %answer-message mismatch)))
-    (flet ((run () (%run-method server env method params id id-present))
-           (run-alone ()
-             (mcp-protocol:with-mcp-session (server (make-symbol "REQUEST"))
-               (values (%run-method server env method params id id-present)))))
+    (labels ((run () (%run-method server env method params id id-present responder))
+             (run-alone ()
+               (mcp-protocol:with-mcp-session (server (make-symbol "REQUEST"))
+                 (values (run)))))
       (cond
         (sid
          (let ((mcp-protocol:*mcp-session* sid))
@@ -455,10 +511,19 @@ stays on the server (0.5.0, #17)."
                          (null found))
                 (setf found (cdr entry))))))))))
 
+(defun %stream-answer-p (env message)
+  "True when the answer to request object MESSAGE can go out event by event. Not
+for INITIALIZE: its session id is a header, known only at the end."
+  (and (getf env :clack.streaming)
+       (%wants-sse env)
+       (nth-value 1 (gethash "id" message))
+       (string/= (gethash "method" message) "initialize")))
+
 (defun make-mcp-app (server &key path allowed-origins allowed-hosts authenticate
                               (principal-test #'equal)
                               (session-id-function #'%default-session-id)
-                              (session-timeout 3600))
+                              (session-timeout 3600)
+                              stream)
   "Clack app: POST JSON-RPC. Accept: text/event-stream → SSE message event.
    DELETE with Mcp-Session-Id ends that session; other methods are 405.
    Host and Origin are checked (403) by MIDDLEWARE-CORS:WRAP-ORIGIN-GUARD:
@@ -474,13 +539,18 @@ stays on the server (0.5.0, #17)."
    -32020 / 400. A body RPC-PROTOCOL-JSON:CLASSIFY-REQUEST refuses (not JSON, a
    batch, not a JSON-RPC 2.0 request object, params not an object) → 400 with
    -32700 / -32600; a client's answer to a server request → 202.
-   JSON-RPC notifications (no id) → 202 empty body. Server notifications sent while a
-   request is handled (progress, log) precede the response as SSE message events; with
-   a plain JSON response they are dropped. Request bodies:
-   HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT with :REQUIRE-TYPE \"application/json\"
-   (limit *MAX-REQUEST-BODY-BYTES*); a Content-Type other than application/json → 415,
-   a body error answers its status (413, 400). A handler condition other than an
-   RPC-ERROR or MCP-ERROR answers -32603 (RPC-PROTOCOL-JSON:ENCODE-CONDITION-RESPONSE).
+   JSON-RPC notifications (no id) → 202 empty body, or 400. Server notifications sent
+   while a request is handled (progress, log) precede the response as SSE message
+   events; with a plain JSON response they are dropped. STREAM (0.9.0): send each one
+   at once when the server streams (:CLACK.STREAMING in the env). The app then returns
+   a function that runs the handler when the server calls it, after the app has
+   returned: special variables bound around the app's call are not seen there, so it is
+   NIL by default (BACKEND-MCP-SERVE passes T). Without it they come with the response.
+   Request bodies: HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT with :REQUIRE-TYPE
+   \"application/json\" (limit *MAX-REQUEST-BODY-BYTES*); a Content-Type other than
+   application/json → 415, a body error answers its status (413, 400). A handler
+   condition other than an RPC-ERROR or MCP-ERROR answers -32603
+   (RPC-PROTOCOL-JSON:ENCODE-CONDITION-RESPONSE).
    Sessions: SESSION-ID-FUNCTION (→ a visible-ASCII string, or NIL for none) names the
    session a successful initialize opens; SESSION-TIMEOUT seconds idle (NIL: never)
    end it. MCP-PROTOCOL:*MCP-SESSION* is bound per request."
@@ -518,7 +588,13 @@ stays on the server (0.5.0, #17)."
                           (rpc-protocol-json:classify-request body :batch nil :params :object)
                         (case kind
                           ((:request :notification)
-                           (%answer-message server env value sid sessions))
+                           (if (and stream (%stream-answer-p env value))
+                               (lambda (responder)
+                                 (let* ((rpc-protocol:*rpc-principal* principal)
+                                        (response (%answer-message server env value sid sessions responder)))
+                                   (when response
+                                     (funcall responder response))))
+                               (%answer-message server env value sid sessions)))
                           (t
                            (if (%client-answer-p body)
                                '(202 () (""))
@@ -1277,7 +1353,8 @@ and its reader, when there is one. A no-op the second time."
                                                    :authenticate authenticate
                                                    :principal-test principal-test
                                                    :session-id-function session-id-function
-                                                   :session-timeout session-timeout)
+                                                   :session-timeout session-timeout
+                                                   :stream t)
                               :host host :port port
                               :backend (or http-server-protocol:*http-server-backend*
                                            (http-server-backend-async:make-async-backend))))

@@ -18,7 +18,7 @@ Server MUST-gaps:
 - Notification POST (no JSON-RPC `id`) → **202** empty body; one the server cannot take → **400**, the error body without an `id` (0.9.0).
 - Error statuses (0.9.0): unsupported protocol version (`-32022`) → **400**. On 2026-07-28 requests, unknown method (`-32601`) → **404**, missing client capability → **400**. Older versions keep 200 for these two. Everything else is a 200 with the JSON-RPC error.
 - Notifications sent before a request fails come first in the SSE answer, then the error (0.9.0).
-- Server notifications sent while a request runs (`send-progress`, `mcp-log`) come before the response as SSE `message` events when the client accepts `text/event-stream`. With a JSON response they are dropped. The server has no GET stream, so its notifications outside a request (resource updates) are not delivered over HTTP; the client takes them from servers that offer one (Client 0.8.0).
+- Server notifications sent while a request runs (`send-progress`, `mcp-log`) come before the response as SSE `message` events when the client accepts `text/event-stream`. Since 0.9.0 each one goes out at once (Streaming answers, below). With a JSON response they are dropped. The server has no GET stream, so its notifications outside a request (resource updates) are not delivered over HTTP; the client takes them from servers that offer one (Client 0.8.0).
 
 ```lisp
 (asdf:load-system "mcp-backend-streamable-http") ; app, client and server
@@ -88,6 +88,13 @@ Server MUST-gaps:
 (mcp-protocol:mcp-serve server :host "0.0.0.0" :port 8080
                                :allowed-hosts '("mcp.internal.example"))
 ```
+
+## Server: streaming answers (0.9.0)
+
+- `mcp-serve` sends a notification the moment the handler does, when the client accepts `text/event-stream` and the HTTP server can stream (`:clack.streaming` in the env; http-server-backend-async, Hunchentoot, Woo). The first one opens the 200, the response closes it. A request without notifications is answered as before, with its own status.
+- SSE answers carry `X-Accel-Buffering: no`, so nginx passes events on.
+- A client that goes away does not stop the handler; what it sends then is dropped.
+- `make-mcp-app` does this with `:stream t`. It is off by default there: the app then returns a function, and the handler runs when the server calls it, after your code around the app has returned. Special variables you bind around `(funcall app env)` are not bound in the handler, and a caller that reads the list body must call the function. Without it all events come with the response.
 
 ## Server: caller authentication (0.7.0)
 

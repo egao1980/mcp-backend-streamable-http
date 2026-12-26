@@ -580,3 +580,89 @@ fails (the client closed the body), then signals CLOSED."
       (mcp-protocol:mcp-initialize client)
       (ok (eq transport (rpc-protocol:rpc-close transport)))
       (ok (eq :delete (getf (first (loopback-requests backend)) :method))))))
+
+;;; 0.9.0 (#38): the server sends notifications while the request runs.
+
+(defun %waiting-server (go-on)
+  "A server whose \"work\" tool sends progress, then says whether GO-ON was
+signalled while it still ran, and as whom."
+  (let ((server (%plain-server)))
+    (mcp-protocol:register-tool
+     server (mcp-protocol:make-mcp-tool
+             "work" :handler (lambda (args)
+                               (declare (ignore args))
+                               (mcp-protocol:send-progress server 1 :progress-token "p1")
+                               (format nil "~:[late~;in time~] ~a ~a" (%wait go-on 10)
+                                       rpc-protocol:*rpc-principal*
+                                       mcp-protocol:*mcp-session*))))
+    server))
+
+(defun %streaming-server-app (server &rest keys)
+  (apply #'%session-app server :stream t
+                               :authenticate (constantly "ann") keys))
+
+(deftest server-notifications-are-sent-while-the-tool-runs
+  (let ((go-on (concurrency-protocol:make-semaphore)))
+    (with-http-app (url (%streaming-server-app (%waiting-server go-on)))
+      (let ((client (%legacy-connect url :era :legacy
+                                         :progress-handler
+                                     (lambda (&rest args)
+                                       (declare (ignore args))
+                                       (concurrency-protocol:signal-semaphore go-on)))))
+        (mcp-protocol:mcp-initialize client)
+        (ok (equal "in time ann s-1" (%tool-text (mcp-protocol:call-tool client "work" nil)))
+            "the progress came first; the handler has its principal and session")
+        (rpc-protocol:rpc-close (mcp-protocol:mcp-client-transport client))))))
+
+(defun %raw-post (url body accept)
+  (let ((headers (make-hash-table :test 'equal)))
+    (%set-metadata-headers headers body)
+    (http:post url :content body
+                   :headers (list* '("Content-Type" . "application/json") (cons "Accept" accept)
+                                   (loop for k being the hash-keys of headers using (hash-value v)
+                                         collect (cons k v))))))
+
+(deftest streamed-answers-have-the-sse-headers
+  (let ((go-on (concurrency-protocol:make-semaphore :count 1)))
+    (with-http-app (url (%streaming-server-app (%waiting-server go-on)))
+      (let ((res (%raw-post url (%versioned-body "tools/call" "2026-07-28" :params '("name" "work"))
+                            "application/json, text/event-stream")))
+        (ok (eql 200 (http-protocol:response-status res)))
+        (ok (equal "no" (http-protocol:response-header res "x-accel-buffering")))
+        (ok (search "text/event-stream" (http-protocol:response-header res "content-type")))))))
+
+(deftest a-streaming-app-answers-the-rest-as-before
+  (with-http-app (url (%streaming-server-app (%busy-server)))
+    (flet ((status (method accept)
+             (http-protocol:response-status
+              (%raw-post url (%versioned-body method "2026-07-28") accept))))
+      (ok (eql 200 (status "tools/list" "text/event-stream")) "no notification")
+      (ok (eql 404 (status "nope/nope" "text/event-stream")) "an error keeps its status")
+      (ok (eql 200 (status "tools/list" "application/json"))))))
+
+(deftest-parametrize a-client-that-left-does-not-stop-the-tool
+    ((head-fails) (t) (nil))
+  ;; the server's responder or writer signals, as on a closed connection
+  (let* ((ran nil)
+         (server (%plain-server))
+         (env (%versioned-env "tools/call" "2026-07-28" :params '("name" "work"))))
+    (mcp-protocol:register-tool
+     server (mcp-protocol:make-mcp-tool
+             "work" :handler (lambda (args)
+                               (declare (ignore args))
+                               (dotimes (i 3)
+                                 (mcp-protocol:send-progress server i :progress-token "p1"))
+                               (setf ran t)
+                               "ok")))
+    (setf (gethash "accept" (getf env :headers)) "text/event-stream")
+    (let ((answer (funcall (mcp-backend-streamable-http:make-mcp-app server :stream t)
+                           (list* :clack.streaming t env)))
+          (heads 0))
+      (ok (functionp answer))
+      (funcall answer (lambda (response)
+                        (declare (ignore response))
+                        (incf heads)
+                        (when head-fails (error "gone"))
+                        (lambda (chunk &key close) (declare (ignore chunk close)) (error "gone"))))
+      (ok ran)
+      (ok (eql 1 heads)))))

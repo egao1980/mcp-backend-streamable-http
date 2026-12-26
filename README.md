@@ -119,6 +119,20 @@ Server MUST-gaps:
 (lambda (args) (declare (ignore args)) (format nil "hello ~a" rpc-protocol:*rpc-principal*))
 ```
 
+## Logs and spans (0.9.0)
+
+Log lines go to log-protocol, logger `MCP-BACKEND-STREAMABLE-HTTP`:
+
+| Level | What |
+|---|---|
+| error | a method or a client-side request handler failed with a host error (the caller sees "internal error"); a principal test failed |
+| warn | a tool answered `isError`; `initialize` opened no session (`:max-sessions`); client: a notification handler failed, an event was not JSON, an answer to a server request did not arrive, the stream reader failed |
+| info | request refused (401, 404 session), a client left a streamed answer, a server stream ended, a DELETE failed |
+
+Lines never carry tokens, principals, session ids or params. An error's own text is logged as it is.
+
+telemetry-protocol spans: one per method the server runs (`:server`) and per message the client sends (`:client`), named `tools/call add` or `tools/list`, with `mcp.method.name`, `jsonrpc.request.id`, `mcp.protocol.version`, `gen_ai.tool.name`. A tool's `isError` sets `error.type` = `tool_error`.
+
 ## License
 
 MIT

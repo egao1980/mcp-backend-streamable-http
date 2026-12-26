@@ -1,5 +1,20 @@
 (in-package #:mcp-backend-streamable-http/tests)
 
+(defmacro with-log-text ((text) &body body)
+  "BODY with (TEXT) → what it logged so far, INFO and up."
+  (let ((stream (gensym "STREAM")) (seen (gensym "SEEN")))
+    `(let* ((,stream (make-string-output-stream))
+            (,seen "")
+            (log-protocol:*log-backend* (log-protocol:make-stream-log-backend :stream ,stream))
+            (log-protocol:*log-level* :info)
+            (log-protocol:*log-async* nil))
+       (flet ((,text () (setf ,seen (concatenate 'string ,seen (get-output-stream-string ,stream)))))
+         ,@body))))
+
+(defun %count-of (needle text)
+  (loop for start = (search needle text) then (search needle text :start2 (1+ start))
+        while start count t))
+
 (defun %headers (&optional (accept "application/json"))
   (let ((h (make-hash-table :test 'equal)))
     (setf (gethash "accept" h) accept

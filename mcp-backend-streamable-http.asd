@@ -27,7 +27,10 @@
                ;; 0.8.1 (#30): the endpoint's origin (http-protocol already loads it).
                "quri"
                ;; 0.9.0 (#34): Mcp-Name in Base64.
-               (:version "encoding-protocol" "0.3.0"))
+               (:version "encoding-protocol" "0.3.0")
+               ;; 0.9.0 (#39)
+               (:version "log-protocol" "0.3.0")
+               (:version "telemetry-protocol" "0.5.1"))
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"

@@ -369,3 +369,59 @@
          (res (funcall app (%env :host "127.0.0.1:8080" :body (%initialize-body 1)))))
     (ok (eql 200 (first res)))
     (ok (null (getf (second res) :mcp-session-id)))))
+
+;;; 0.9.0 (#39): log lines and spans
+
+(defun %failing-server ()
+  (let ((server (%plain-server)))
+    (mcp-protocol:register-resource
+     server (mcp-protocol:make-mcp-resource
+             "memo://boom" :name "boom"
+             :handler (lambda (uri) (declare (ignore uri)) (error "disk is full"))))
+    (mcp-protocol:register-tool
+     server (mcp-protocol:make-mcp-tool
+             "boom" :handler (lambda (args) (declare (ignore args)) (error "no such file"))))
+    server))
+
+(deftest a-server-fault-is-logged-once
+  (with-log-text (text)
+    (let ((res (%post (mcp-backend-streamable-http:make-mcp-app (%failing-server)) nil
+                      "resources/read" (mcp-protocol:json-object "uri" "memo://boom"))))
+      (ok (search "internal error" (first (third res))))
+      (ng (search "disk" (first (third res))))
+      (ok (eql 1 (%count-of "disk is full" (text))))
+      (ok (search "ERROR" (text)))
+      (ok (search "resources/read" (text)))
+      (ng (search "memo://boom" (text)) "no params"))))
+
+(deftest a-tool-error-and-refusals-are-logged
+  (with-log-text (text)
+    (%post (mcp-backend-streamable-http:make-mcp-app (%failing-server)) nil
+           "tools/call" (mcp-protocol:json-object "name" "boom"))
+    (ok (search "tool=boom" (text)))
+    (%post (%session-app (%plain-server)) "s-secret" "tools/list" (mcp-protocol:json-object))
+    (ok (search "status=404" (text)))
+    (ng (search "s-secret" (text)) "a session id is a credential")
+    (%post (%auth-app) nil "tools/list" (mcp-protocol:json-object))
+    (ok (search "status=401" (text)))
+    (let ((app (%session-app (make-instance 'mcp-protocol:mcp-server
+                                            :name "n" :version "1" :max-sessions 1))))
+      (dotimes (i 2)
+        (funcall app (%env :host "127.0.0.1:8080" :body (%initialize-body i))))
+      (ok (eql 1 (%count-of "opened no session" (text)))))))
+
+(deftest methods-run-in-a-span
+  (let ((telemetry-protocol:*telemetry-backend*
+          (telemetry-protocol:make-recording-telemetry-backend))
+        (app (mcp-backend-streamable-http:make-mcp-app (%failing-server))))
+    (%post app nil "tools/call" (mcp-protocol:json-object "name" "boom"))
+    (%post app nil "resources/read" (mcp-protocol:json-object "uri" "memo://boom"))
+    (let* ((spans (telemetry-protocol:recorded-spans telemetry-protocol:*telemetry-backend*))
+           (tool (find "tools/call boom" spans
+                       :key #'telemetry-protocol:telemetry-span-name :test #'equal))
+           (read (find "resources/read" spans
+                       :key #'telemetry-protocol:telemetry-span-name :test #'equal)))
+      (ok (eq :server (telemetry-protocol:telemetry-span-kind tool)))
+      (ok (search "tool_error"
+                  (prin1-to-string (telemetry-protocol:telemetry-span-attributes tool))))
+      (ok (eq :error (telemetry-protocol:telemetry-span-status read))))))

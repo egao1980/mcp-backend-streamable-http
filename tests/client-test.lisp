@@ -282,6 +282,33 @@ answer) gets 202."
       (ok (equal '(-1 "user rejected") (list (gethash "code" e) (gethash "message" e)))
           "an RPC-ERROR goes as it is"))))
 
+(deftest what-the-client-drops-is-logged
+  ;; 0.9.0 (#39): a failing notification handler, an event that is not JSON, a
+  ;; failing request handler, an answer the server refuses
+  (with-log-text (text)
+    (with-loopback (backend
+                    (let ((app (%scripted-app
+                                (lambda (method id)
+                                  (declare (ignore method))
+                                  (list (rpc-protocol:encode-notification "notifications/x" (%obj))
+                                        "not json"
+                                        (rpc-protocol:encode-request "sampling/createMessage" (%obj) :id 9)
+                                        (rpc-protocol:encode-response (%obj "tools" #()) :id id))))))
+                      (lambda (env)
+                        (if (search "\"method\"" (getf env :raw-body))
+                            (funcall app env)
+                            '(500 () ("no"))))))
+      (declare (ignorable backend))
+      (let* ((client (%connect :era :legacy))
+             (transport (mcp-protocol:mcp-client-transport client)))
+        (setf (mcp-backend-streamable-http:transport-on-notification transport)
+              (lambda (method params) (declare (ignore method params)) (error "hook broke"))
+              (mcp-backend-streamable-http:transport-on-request transport)
+              (lambda (method params) (declare (ignore method params)) (error "sampler broke")))
+        (ok (null (mcp-protocol:list-tools client)) "the call itself is fine")))
+    (dolist (needle '("hook broke" "not JSON" "sampler broke" "HTTP 500"))
+      (ok (eql 1 (%count-of needle (text))) needle))))
+
 (deftest the-app-accepts-a-client-answer
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%busy-server)))
          (res (funcall app (list :request-method :post :path-info "/"

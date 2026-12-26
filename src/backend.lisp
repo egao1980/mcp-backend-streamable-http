@@ -76,6 +76,31 @@ POSTed there: the caller's headers would go with it."))
 (defun use-streamable-http-mcp-backend ()
   (setf mcp-protocol:*mcp-backend* (make-streamable-http-mcp-backend)))
 
+;;; 0.9.0 (#39): what fails out of the caller's sight is logged (log-protocol,
+;;; logger MCP-BACKEND-STREAMABLE-HTTP): server faults at :ERROR; dropped messages
+;;; and failed deliveries at :WARN; refusals and a stream's end at :INFO. Never a
+;;; token, a principal, params or a session id. One telemetry span per method the
+;;; server runs and per call the client makes.
+
+(defun %condition-text (condition)
+  (format nil "~a: ~a" (type-of condition) condition))
+
+(defun %call-tool-name (method params)
+  "The tool a tools/call names, or NIL."
+  (and (string= method "tools/call") (%param-string params "name")))
+
+(defun %span-name (method params)
+  (format nil "~a~@[ ~a~]" method (%call-tool-name method params)))
+
+(defun %span-attributes (method params id)
+  "Names from OpenTelemetry's MCP conventions."
+  (let ((tool (%call-tool-name method params))
+        (version (%body-version params)))
+    `("mcp.method.name" ,method
+      ,@(when id `("jsonrpc.request.id" ,(princ-to-string id)))
+      ,@(when version `("mcp.protocol.version" ,version))
+      ,@(when tool `(,telemetry-protocol:+gen-ai-tool-name+ ,tool)))))
+
 (defun %header (env name)
   (let ((headers (getf env :headers)))
     (cond
@@ -164,7 +189,10 @@ the test, or a principal on one side only, refuses. Two anonymous callers (no
 :AUTHENTICATE) are the same."
   (if (and opener caller)
       (handler-case (funcall (%sessions-principal-test sessions) opener caller)
-        (error () nil))
+        (error (c)
+          (log-protocol:log-error "principal test failed, caller refused"
+                                  :condition (%condition-text c))
+          nil))
       (and (null opener) (null caller))))
 
 (defun %touch-session (sessions id principal)
@@ -368,7 +396,9 @@ the lock held."
           (setf (%events-writer events)
                 (funcall (%events-responder events) (list 200 +sse-headers+))))
         (funcall (%events-writer events) (%sse-event data)))
-    (error () (setf (%events-closed events) t))))
+    (error (c)
+      (setf (%events-closed events) t)
+      (log-protocol:info "client left the event stream" :condition (%condition-text c)))))
 
 (defun %send-event (events data)
   "The notification DATA (encoded) of a running method."
@@ -395,6 +425,21 @@ it: then the second value is the Clack response, NIL when it is already sent."
       (values (or open kept)
               (and (not open) kept (%sse-answer (reverse (cons message kept))))))))
 
+(defun %dispatch (server method params id)
+  "MCP-PROTOCOL:DISPATCH-MCP-METHOD in a span. A tool's own error is a result
+(isError), not a condition: it is logged by the tool's name."
+  (telemetry-protocol:with-span ((%span-name method params)
+                                 :kind :server
+                                 :attributes (%span-attributes method params id))
+    (let ((result (mcp-protocol:dispatch-mcp-method server method params)))
+      (when (and (string= method "tools/call") (eq t (mcp-protocol:param result "isError")))
+        (telemetry-protocol:set-span-attribute
+         telemetry-protocol:*telemetry-backend* telemetry-protocol:*current-span*
+         telemetry-protocol:+error-type+ "tool_error")
+        (log-protocol:warn "tool answered with an error"
+                           :tool (%call-tool-name method params) :id id))
+      result)))
+
 (defun %run-method (server env method params id id-present &optional responder)
   "Dispatch METHOD → (values RESPONSE OK-P). RESPONSE is NIL when it went out
 through RESPONDER, event by event."
@@ -408,8 +453,12 @@ through RESPONDER, event by event."
                         (%send-event events (rpc-protocol:encode-notification
                                              note-method note-params))))))
               (rpc-protocol:encode-response
-               (mcp-protocol:dispatch-mcp-method server method params) :id id))
-          (error (c) (%condition-response c (if id-present id :omit))))
+               (%dispatch server method params id) :id id))
+          (error (c)
+            (unless (typep c '(or mcp-protocol:mcp-error rpc-protocol:rpc-error))
+              (log-protocol:log-error "method failed" :method method :id id
+                                                      :condition (%condition-text c)))
+            (%condition-response c (if id-present id :omit))))
       (multiple-value-bind (notified response)
           (and events (%finish-events events message))
         (values
@@ -457,6 +506,8 @@ NIL when it went out through RESPONDER (%RUN-METHOD)."
                            (list* :mcp-session-id new (second response))
                            (cddr response)))
                    (t
+                    (log-protocol:warn "initialize opened no session"
+                                       :max-sessions (mcp-protocol:mcp-server-max-sessions server))
                     (mcp-protocol:end-mcp-session server new)
                     response))))))
         (t (run-alone))))))
@@ -519,6 +570,10 @@ for INITIALIZE: its session id is a header, known only at the end."
        (nth-value 1 (gethash "id" message))
        (string/= (gethash "method" message) "initialize")))
 
+(defun %log-refusal (env status reason)
+  (log-protocol:info "request refused" :status status :reason reason
+                                       :remote-addr (getf env :remote-addr)))
+
 (defun make-mcp-app (server &key path allowed-origins allowed-hosts authenticate
                               (principal-test #'equal)
                               (session-id-function #'%default-session-id)
@@ -566,11 +621,13 @@ for INITIALIZE: its session id is a header, known only at the end."
               (block app
                 (let ((principal (and authenticate (funcall authenticate env))))
                   (when (and authenticate (null principal))
+                    (%log-refusal env 401 "no principal")
                     (return-from app +unauthorized-response+))
                   (%sweep-sessions server sessions)
                   (let ((rpc-protocol:*rpc-principal* principal)
                         (sid (%header env "mcp-session-id")))
                     (when (and sid (not (%touch-session sessions sid principal)))
+                      (%log-refusal env 404 "unknown or expired session")
                       (return-from app
                         '(404 (:content-type "text/plain") ("unknown or expired session"))))
                     (when (eq (getf env :request-method) :delete)
@@ -739,16 +796,31 @@ goes through %HANDLE-SSE-BODY."
                  (error (c)
                    ;; 0.9.0 (#36): an RPC-ERROR as it is, else "internal error"; the text
                    ;; of a host's error stays here.
+                   (unless (typep c 'rpc-protocol:rpc-error)
+                     (log-protocol:log-error "handler of a server request failed"
+                                             :method method :id id
+                                             :condition (%condition-text c)))
                    (rpc-protocol-json:encode-condition-response c :id id)))))
     ;; The reply's own HTTP answer (202) carries nothing for us; a failure to
     ;; deliver it must not cost the call it arrived in.
-    (ignore-errors (%body-string (%post-wire transport method wire)))))
+    (flet ((undelivered (reason)
+             (log-protocol:warn "answer to a server request not delivered"
+                                :method method :id id :reason reason)))
+      (handler-case
+          (let ((res (%post-wire transport method wire)))
+            (%body-string res)
+            (unless (<= 200 (http-protocol:response-status res) 299)
+              (undelivered (format nil "HTTP ~a" (http-protocol:response-status res)))))
+        (error (c) (undelivered (%condition-text c)))))))
 
 (defun %event-message (event)
   "The JSON-RPC message in EVENT's data, or NIL (no data, not JSON: dropped)."
   (let ((data (sse-protocol:sse-event-data event)))
-    (and data (plusp (length data))
-         (ignore-errors (rpc-protocol:decode-message data)))))
+    (when (and data (plusp (length data)))
+      (handler-case (rpc-protocol:decode-message data)
+        (error ()
+          (log-protocol:warn "event dropped, its data is not JSON" :length (length data))
+          nil)))))
 
 (defun %route-message (transport msg)
   "Route the server's message MSG: a notification to ON-NOTIFICATION, a request
@@ -764,7 +836,10 @@ to ON-REQUEST with its answer POSTed at once. → MSG when it is a response, els
          (let ((fn (transport-on-notification transport)))
            ;; The one place a notification handler's error is dropped.
            (when fn
-             (ignore-errors (funcall fn method (gethash "params" msg)))))
+             (handler-case (funcall fn method (gethash "params" msg))
+               (error (c)
+                 (log-protocol:warn "notification handler failed"
+                                    :method method :condition (%condition-text c))))))
          nil)))))
 
 (defun %response-for-p (msg id)
@@ -879,9 +954,12 @@ backend streams (:WANT-STREAM T), and the caller closes it."
     result))
 
 (defun %post (transport method params &key timeout id notify)
-  (if (eq :sse (%transport-kind transport))
-      (%legacy-send transport method params :timeout timeout :id id :notify notify)
-      (%streamable-send transport method params :timeout timeout :id id :notify notify)))
+  (telemetry-protocol:with-span ((%span-name method params)
+                                 :kind :client
+                                 :attributes (%span-attributes method params id))
+    (if (eq :sse (%transport-kind transport))
+        (%legacy-send transport method params :timeout timeout :id id :notify notify)
+        (%streamable-send transport method params :timeout timeout :id id :notify notify))))
 
 (defun %error-message (text content-type)
   "The JSON-RPC error message in TEXT, a non-2xx answer's body, or NIL. Only a
@@ -938,7 +1016,7 @@ when it has one, else RPC-ERROR \"HTTP <status> <body>\"."
         (when (member status '(404 405))
           (when (%probe-legacy transport timeout)
             (return-from %streamable-send
-              (%post transport method params :timeout timeout :id id :notify notify)))
+              (%legacy-send transport method params :timeout timeout :id id :notify notify)))
           (when (eql status 405)
             (%unsupported transport status)))
         (when (and success (%sse-content-type-p ctype)
@@ -1051,11 +1129,14 @@ Another error ends it too and is kept for CLOSE-SERVER-STREAM (0.8.1)."
              (handler-bind ((sse-protocol:sse-parse-limit-error #'sse-protocol:skip-event))
                (loop for event = (sse-protocol:read-sse-event reader)
                      while event
-                     do (%stream-event stream event)))
+                     do (%stream-event stream event))
+               (log-protocol:info "server stream ended"))
            ;; The connection broke, or the body was closed under the read:
            ;; that is the stream's end.
-           ((or http-protocol:http-error stream-error) () nil)
+           ((or http-protocol:http-error stream-error) (c)
+             (log-protocol:info "server stream ended" :condition (%condition-text c)))
            (error (c)
+             (log-protocol:warn "server stream reader failed" :condition (%condition-text c))
              (concurrency-protocol:with-lock ((%transport-lock (%stream-transport stream)))
                (setf (slot-value stream 'failure) c))))
       (%stream-ended stream))))
@@ -1276,11 +1357,15 @@ response comes on the stream. TIMEOUT bounds the POST and the wait."
 effort: a server may refuse (405) or be gone, and the session then times out."
   (let ((sid (transport-session-id transport)))
     (when sid
-      (ignore-errors
-        (%ensure-http-backend)
-        (http:delete (%ensure-url transport)
-                     :headers (%stream-headers transport)
-                     :timeout +end-session-timeout+))
+      (handler-case
+          (progn
+            (%ensure-http-backend)
+            (http:delete (%ensure-url transport)
+                         :headers (%stream-headers transport)
+                         :timeout +end-session-timeout+))
+        (error (c)
+          (log-protocol:info "session not ended on the server"
+                             :condition (%condition-text c))))
       (%forget-session transport sid))))
 
 (defmethod rpc-protocol:backend-rpc-close ((transport streamable-http-rpc-transport) &key)

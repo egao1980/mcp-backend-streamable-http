@@ -225,6 +225,32 @@ answer) gets 202."
                  (gethash "code" (gethash "error" (third answers))))
             "sampling without a handler → -32601")))))
 
+(deftest a-failed-handlers-text-is-not-sent-to-the-server
+  ;; 0.9.0 (#36)
+  (flet ((answer (condition)
+           (with-loopback (backend
+                           (%scripted-app
+                            (lambda (method id)
+                              (declare (ignore method))
+                              (list (rpc-protocol:encode-request "sampling/createMessage" (%obj) :id 9)
+                                    (rpc-protocol:encode-response (%obj "tools" #()) :id id)))))
+             (let ((client (%connect :era :legacy)))
+               (setf (mcp-backend-streamable-http:transport-on-request
+                      (mcp-protocol:mcp-client-transport client))
+                     (lambda (method params) (declare (ignore method params)) (error condition)))
+               (mcp-protocol:list-tools client)
+               (getf (first (loopback-requests backend)) :body)))))
+    (let ((body (answer (make-condition 'simple-error
+                                        :format-control "cannot open /Users/me/.secrets/key"))))
+      (ok (not (search "secrets" body)) body)
+      (ok (eql rpc-protocol:+internal-error+
+               (gethash "code" (gethash "error" (rpc-protocol:decode-message body))))))
+    (let ((e (gethash "error" (rpc-protocol:decode-message
+                               (answer (make-condition 'rpc-protocol:rpc-error
+                                                       :code -1 :message "user rejected"))))))
+      (ok (equal '(-1 "user rejected") (list (gethash "code" e) (gethash "message" e)))
+          "an RPC-ERROR goes as it is"))))
+
 (deftest the-app-accepts-a-client-answer
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%busy-server)))
          (res (funcall app (list :request-method :post :path-info "/"

@@ -580,14 +580,10 @@ goes through %HANDLE-SSE-BODY."
                        (rpc-protocol:encode-error-response
                         rpc-protocol:+method-not-found+
                         (format nil "method not found: ~a" method) :id id))
-                 (rpc-protocol:rpc-error (c)
-                   (rpc-protocol:encode-error-response
-                    (or (rpc-protocol:rpc-error-code c) rpc-protocol:+internal-error+)
-                    (or (rpc-protocol:rpc-error-message c) "rpc error")
-                    :id id :data (rpc-protocol:rpc-error-data c)))
                  (error (c)
-                   (rpc-protocol:encode-error-response
-                    rpc-protocol:+internal-error+ (princ-to-string c) :id id)))))
+                   ;; 0.9.0 (#36): an RPC-ERROR as it is, else "internal error"; the text
+                   ;; of a host's error stays here.
+                   (rpc-protocol-json:encode-condition-response c :id id)))))
     ;; The reply's own HTTP answer (202) carries nothing for us; a failure to
     ;; deliver it must not cost the call it arrived in.
     (ignore-errors (%body-string (%post-wire transport method wire)))))

@@ -20,10 +20,10 @@
                ;; 0.8.0 (#11): MAKE-SSE-READER, SKIP-EVENT.
                (:version "sse-protocol" "0.2.0")
                ;; 0.8.0 (#11): :WANT-STREAM bodies, APPLY-CLIENT-BASE-URL!.
-               (:version "http-protocol" "0.13.0")
+               (:version "http-protocol" "0.15.1")
                ;; 0.8.0 (#11): *EVENT-BACKEND* carried into the reader thread.
                "event-protocol"
-               (:version "http-server-protocol" "0.10.0") "babel"
+               (:version "http-server-protocol" "0.15.0") "babel"
                ;; 0.8.1 (#30): the endpoint's origin (http-protocol already loads it).
                "quri"
                ;; 0.9.0 (#34): Mcp-Name in Base64.

@@ -101,23 +101,10 @@ POSTed there: the caller's headers would go with it."))
       ,@(when version `("mcp.protocol.version" ,version))
       ,@(when tool `(,telemetry-protocol:+gen-ai-tool-name+ ,tool)))))
 
-(defun %header (env name)
-  (let ((headers (getf env :headers)))
-    (cond
-      ((hash-table-p headers)
-       (or (gethash name headers)
-           (gethash (string-downcase name) headers)))
-      ((listp headers)
-       (cdr (assoc name headers :test #'string-equal)))
-      (t nil))))
-
 (defun %wants-sse (env)
-  (let ((accept (or (getf env :accept) (%header env "accept") "")))
+  (let ((accept (or (getf env :accept) (http-server-protocol:request-header env "accept") "")))
     (and (stringp accept)
          (search "text/event-stream" accept :test #'char-equal))))
-
-(defun %octets-to-string (octets)
-  (babel:octets-to-string octets :encoding :utf-8))
 
 ;;; 0.5.0 (#16): the Host / Origin guard against DNS rebinding.
 ;;; 0.5.1 (#20): it is MIDDLEWARE-CORS:WRAP-ORIGIN-GUARD (middleware-cors 0.4.0,
@@ -304,14 +291,14 @@ MCP-Protocol-Version header says so. INITIALIZE belongs to the older versions."
       (and (string/= method "initialize")
            (or (mcp-protocol:modern-protocol-version-p (%body-version params))
                (mcp-protocol:modern-protocol-version-p
-                (%header env "mcp-protocol-version"))))))
+                (http-server-protocol:request-header env "mcp-protocol-version"))))))
 
 (defun %check-mcp-headers (env method params id id-present)
   "HeaderMismatch (-32020) / HTTP 400 when an MCP header disagrees with the
 JSON-RPC body, or a modern request lacks one; else NIL. A notification needs none."
   (let ((required (and id-present (%modern-request-p env method params)))
-        (version (%header env "mcp-protocol-version"))
-        (name (%header env "mcp-name"))
+        (version (http-server-protocol:request-header env "mcp-protocol-version"))
+        (name (http-server-protocol:request-header env "mcp-name"))
         (body-version (%body-version params))
         (body-name (%body-name method params)))
     (flet ((check (header value body-value)
@@ -327,7 +314,7 @@ JSON-RPC body, or a modern request lacks one; else NIL. A notification needs non
       (check "MCP-Protocol-Version" version
              ;; a header that names a version the body does not is a mismatch too
              (or body-version (and required "")))
-      (check "Mcp-Method" (%header env "mcp-method") method)
+      (check "Mcp-Method" (http-server-protocol:request-header env "mcp-method") method)
       (check "Mcp-Name" (and name (or (%decode-header-value name) "")) body-name))
     nil))
 
@@ -525,7 +512,7 @@ NIL when it went out through RESPONDER (%RUN-METHOD)."
 
 (defun %bearer-token (env)
   "The token of ENV's `Authorization: Bearer <token>` header (scheme in any case), or NIL."
-  (let* ((value (%header env "authorization"))
+  (let* ((value (http-server-protocol:request-header env "authorization"))
          (space (and (stringp value) (position #\Space value))))
     (when (and space (string-equal "Bearer" value :end2 space))
       (let ((token (string-trim " " (subseq value space))))
@@ -625,7 +612,7 @@ for INITIALIZE: its session id is a header, known only at the end."
                     (return-from app +unauthorized-response+))
                   (%sweep-sessions server sessions)
                   (let ((rpc-protocol:*rpc-principal* principal)
-                        (sid (%header env "mcp-session-id")))
+                        (sid (http-server-protocol:request-header env "mcp-session-id")))
                     (when (and sid (not (%touch-session sessions sid principal)))
                       (%log-refusal env 404 "unknown or expired session")
                       (return-from app
@@ -732,18 +719,6 @@ the server sends in an SSE response."
                  :on-notification on-notification
                  :on-request on-request))
 
-(defun %body-string (response)
-  "RESPONSE's body as text. A streamed body is read to its end and closed."
-  (let ((b (http-protocol:response-body response)))
-    (cond
-      ((stringp b) b)
-      ((streamp b)
-       (unwind-protect (%octets-to-string (http-protocol:slurp-octets b))
-         (close b)))
-      ((vectorp b)
-       (%octets-to-string b))
-      (t ""))))
-
 (defun %close-body (body)
   "Close BODY when it is a stream (a :WANT-STREAM body); later data is not read."
   (when (streamp body)
@@ -753,7 +728,7 @@ the server sends in an SSE response."
   "BODY (a stream, a string or octets) as an input stream."
   (cond ((streamp body) body)
         ((stringp body) (make-string-input-stream body))
-        ((vectorp body) (make-string-input-stream (%octets-to-string body)))
+        ((vectorp body) (make-string-input-stream (encoding-protocol:decode body :encoding :utf-8)))
         (t (make-string-input-stream ""))))
 
 (defun %sse-content-type-p (content-type)
@@ -808,7 +783,7 @@ goes through %HANDLE-SSE-BODY."
                                 :method method :id id :reason reason)))
       (handler-case
           (let ((res (%post-wire transport method wire)))
-            (%body-string res)
+            (http-protocol:response-data res :octets) ; read and closed
             (unless (<= 200 (http-protocol:response-status res) 299)
               (undelivered (format nil "HTTP ~a" (http-protocol:response-status res)))))
         (error (c) (undelivered (%condition-text c)))))))
@@ -1002,7 +977,7 @@ when it has one, else RPC-ERROR \"HTTP <status> <body>\"."
                       (%close-body body))))
            (setf (transport-established transport) t)
            (return-from %streamable-send (%call-result transport method msg))))))
-    (let* ((text (%body-string res))
+    (let* ((text (http-protocol:response-data res :text))
            (success (<= 200 status 299))
            (rpc-error (and (not success) (%error-message text ctype))))
       ;; 0.9.0 (#37): a 404 is the session's end, unless it is about the method.
@@ -1302,7 +1277,7 @@ event is `endpoint` and the transport now speaks :SSE, else NIL (the stream clos
 non-2xx answer → its JSON-RPC error when the body is one (0.8.1), else RPC-ERROR."
   (let* ((res (%post-wire transport method wire :params params :timeout timeout))
          (status (http-protocol:response-status res))
-         (text (%body-string res)))
+         (text (http-protocol:response-data res :text)))
     (unless (<= 200 status 299)
       (%http-error status text
                    (%error-message text (http-protocol:response-header res "content-type"))))

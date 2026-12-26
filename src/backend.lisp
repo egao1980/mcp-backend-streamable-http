@@ -206,13 +206,18 @@ the test, or a principal on one side only, refuses. Two anonymous callers (no
       (error 'type-error :datum id :expected-type '(or null (satisfies %session-id-p))))
     id))
 
+(defun %json-answer (status message)
+  "STATUS with the JSON-RPC MESSAGE (encoded) as an application/json body."
+  (list status '(:content-type "application/json; charset=utf-8") (list message)))
+
 (defun %header-mismatch (id message)
-  (list 400
-        '(:content-type "application/json; charset=utf-8")
-        (list (rpc-protocol:encode-error-response
-               mcp-protocol:+mcp-error-header-mismatch+
-               message
-               :id id))))
+  (%json-answer 400 (rpc-protocol:encode-error-response
+                     mcp-protocol:+mcp-error-header-mismatch+ message :id id)))
+
+(defun %body-version (params)
+  "The protocol version PARAMS' _meta names, or NIL."
+  (mcp-protocol:param (mcp-protocol:param params "_meta")
+                      "io.modelcontextprotocol/protocolVersion"))
 
 (defun %check-mcp-headers (env method params id)
   "HeaderMismatch (-32020) / HTTP 400 when MCP-* disagrees with the JSON-RPC body."
@@ -234,62 +239,82 @@ the test, or a principal on one side only, refuses. Two anonymous callers (no
        (%header-mismatch id "Mcp-Name does not match tool/prompt name or resource URI"))
       (t nil))))
 
+;;; 0.9.0 (#35): one place builds the answer to a dispatched method, for success
+;;; and error alike, from the encoded response, the notifications sent on the way
+;;; and the status 2026-07-28 asks for. A notification is never answered with a
+;;; response: 202, or 400 with an error body that has no id. Requests of the older
+;;; versions keep 200 for -32601.
+
+(defun %modern-request-p (env method params)
+  "True for a request of the stateless era (2026-07-28 on): its _meta or its
+MCP-Protocol-Version header says so. INITIALIZE belongs to the older versions."
+  (or (string= method "server/discover")
+      (and (string/= method "initialize")
+           (or (mcp-protocol:modern-protocol-version-p (%body-version params))
+               (mcp-protocol:modern-protocol-version-p
+                (%header env "mcp-protocol-version"))))))
+
+(defun %condition-response (condition id)
+  "→ (values MESSAGE CODE), the encoded error response for CONDITION. Any
+other than an RPC-ERROR or MCP-ERROR is a server fault: its text (paths, values)
+stays on the server (0.5.0, #17)."
+  (typecase condition
+    (mcp-protocol:mcp-error
+     (let ((code (or (mcp-protocol:mcp-error-code condition) rpc-protocol:+internal-error+)))
+       (values (rpc-protocol:encode-error-response
+                code (or (mcp-protocol:mcp-error-message condition) "mcp error")
+                :id id :data (mcp-protocol:mcp-error-data condition))
+               code)))
+    (t
+     (values (rpc-protocol-json:encode-condition-response condition :id id)
+             (or (and (typep condition 'rpc-protocol:rpc-error)
+                      (rpc-protocol:rpc-error-code condition))
+                 rpc-protocol:+internal-error+)))))
+
+(defun %error-status (code modern)
+  "The HTTP status of an error response with CODE; MODERN: a 2026-07-28 request."
+  (cond
+    ((or (eql code mcp-protocol:+mcp-error-header-mismatch+)
+         (eql code mcp-protocol:+mcp-error-unsupported-protocol-version+))
+     400)
+    ((not modern) 200)
+    ((eql code mcp-protocol:+mcp-error-missing-client-capability+) 400)
+    ((eql code rpc-protocol:+method-not-found+) 404)
+    (t 200)))
+
+(defun %sse-event (data)
+  "DATA (an encoded JSON-RPC message) as the text of one SSE message event."
+  (sse-protocol:encode-sse-event (sse-protocol:make-sse-event :event "message" :data data)))
+
 (defun %run-method (server env method params id id-present)
   "Dispatch METHOD → (values RESPONSE OK-P)."
-  (handler-case
-      (let* ((sse (%wants-sse env))
-             (notes '())
-             (result (let ((mcp-protocol:*mcp-notifier*
-                             (lambda (note-method note-params)
-                               (when sse
-                                 (push (rpc-protocol:encode-notification note-method note-params)
-                                       notes)))))
-                       (mcp-protocol:dispatch-mcp-method server method params))))
-        (values
-         (cond
-           ((not id-present)
-            '(202 () ("")))
-           (sse
-            (list 200
-                  '(:content-type "text/event-stream; charset=utf-8"
-                    :cache-control "no-cache")
-                  (mapcar (lambda (data)
-                            (sse-protocol:encode-sse-event
-                             (sse-protocol:make-sse-event :event "message" :data data)))
-                          (append (reverse notes)
-                                  (list (rpc-protocol:encode-response result :id id))))))
-           (t
-            (list 200
-                  '(:content-type "application/json; charset=utf-8")
-                  (list (rpc-protocol:encode-response result :id id)))))
-         t))
-    (rpc-protocol:rpc-error (c)
-      (values (list (if (eql (rpc-protocol:rpc-error-code c)
-                             mcp-protocol:+mcp-error-header-mismatch+)
-                        400
-                        200)
-                    '(:content-type "application/json; charset=utf-8")
-                    (list (rpc-protocol:encode-error-response
-                           (rpc-protocol:rpc-error-code c)
-                           (or (rpc-protocol:rpc-error-message c) "rpc error")
-                           :id id :data (rpc-protocol:rpc-error-data c))))
-              nil))
-    (mcp-protocol:mcp-error (c)
-      (values (list 200
-                    '(:content-type "application/json; charset=utf-8")
-                    (list (rpc-protocol:encode-error-response
-                           (or (mcp-protocol:mcp-error-code c)
-                               rpc-protocol:+internal-error+)
-                           (or (mcp-protocol:mcp-error-message c) "mcp error")
-                           :id id :data (mcp-protocol:mcp-error-data c))))
-              nil))
-    ;; 0.5.0 (#17): anything else is a server fault; its text (paths, values)
-    ;; stays on the server.
-    (error (c)
-      (values (list 200
-                    '(:content-type "application/json; charset=utf-8")
-                    (list (rpc-protocol-json:encode-condition-response c :id id)))
-              nil))))
+  (let ((sse (and id-present (%wants-sse env)))
+        (notes '()))
+    (multiple-value-bind (message error-code)
+        (handler-case
+            (let ((mcp-protocol:*mcp-notifier*
+                    (lambda (note-method note-params)
+                      (when sse
+                        (push (rpc-protocol:encode-notification note-method note-params)
+                              notes)))))
+              (rpc-protocol:encode-response
+               (mcp-protocol:dispatch-mcp-method server method params) :id id))
+          (error (c) (%condition-response c (if id-present id :omit))))
+      (values
+       (cond
+         ((not id-present)
+          (if error-code
+              (%json-answer 400 message)
+              '(202 () (""))))
+         ((or notes (and sse (null error-code)))
+          (list 200
+                '(:content-type "text/event-stream; charset=utf-8"
+                  :cache-control "no-cache")
+                (mapcar #'%sse-event (reverse (cons message notes)))))
+         (t
+          (%json-answer (%error-status error-code (%modern-request-p env method params))
+                        message)))
+       (null error-code)))))
 
 (defun %answer-message (server env msg sid sessions)
   "The response to request object MSG, in session SID (or a new or one-off one)."
@@ -735,24 +760,23 @@ backend streams (:WANT-STREAM T), and the caller closes it."
       (%legacy-send transport method params :timeout timeout :id id :notify notify)
       (%streamable-send transport method params :timeout timeout :id id :notify notify)))
 
-(defun %method-not-found-body-p (text content-type)
-  "True when TEXT is a JSON-RPC -32601 error: a 404 that is about the method, not
-about the session or the URL."
-  (let* ((msg (ignore-errors (%decode-body text content-type)))
-         (err (and (hash-table-p msg) (gethash "error" msg))))
-    (and (hash-table-p err)
-         (eql rpc-protocol:+method-not-found+ (gethash "code" err)))))
-
-(defun %http-error (status text content-type)
-  "Signal the error of a non-2xx answer: the JSON-RPC error of its body when it
-is one, else RPC-ERROR \"HTTP <status> <body>\"."
+(defun %error-message (text content-type)
+  "The JSON-RPC error message in TEXT, a non-2xx answer's body, or NIL. Only a
+server that speaks this transport sends one: no reason to probe for HTTP+SSE."
   (let ((msg (ignore-errors (%decode-body text content-type))))
-    (if (and msg (hash-table-p msg) (gethash "error" msg))
-        (rpc-protocol-json:response-result msg)
-        (error 'rpc-protocol:rpc-error
-               :message (format nil "HTTP ~a~@[ ~a~]" status
-                                (and (plusp (length text)) text))
-               :code rpc-protocol:+internal-error+))))
+    (and (hash-table-p msg)
+         (hash-table-p (gethash "error" msg))
+         msg)))
+
+(defun %http-error (status text message)
+  "Signal the error of a non-2xx answer: MESSAGE, the JSON-RPC error of its body,
+when it has one, else RPC-ERROR \"HTTP <status> <body>\"."
+  (if message
+      (rpc-protocol-json:response-result message)
+      (error 'rpc-protocol:rpc-error
+             :message (format nil "HTTP ~a~@[ ~a~]" status
+                              (and (plusp (length text)) text))
+             :code rpc-protocol:+internal-error+)))
 
 (defun %streamable-send (transport method params &key timeout id notify)
   (let* ((wire (if notify
@@ -777,10 +801,16 @@ is one, else RPC-ERROR \"HTTP <status> <body>\"."
                       (%close-body body))))
            (setf (transport-established transport) t)
            (return-from %streamable-send (%call-result transport method msg))))))
-    (let ((text (%body-string res)))
-      (when (and (eql status 404) (not (%method-not-found-body-p text ctype)))
+    (let* ((text (%body-string res))
+           (success (<= 200 status 299))
+           (rpc-error (and (not success) (%error-message text ctype))))
+      ;; 0.9.0 (#37): a 404 is the session's end, unless it is about the method.
+      (when (and (eql status 404)
+                 (not (and rpc-error
+                           (eql rpc-protocol:+method-not-found+
+                                (gethash "code" (gethash "error" rpc-error))))))
         (%forget-session transport sid))
-      (unless (transport-established transport)
+      (unless (or (transport-established transport) rpc-error)
         ;; 0.8.0: 405 / 404 before the first success → probe for HTTP+SSE.
         (when (member status '(404 405))
           (when (%probe-legacy transport timeout)
@@ -788,19 +818,18 @@ is one, else RPC-ERROR \"HTTP <status> <body>\"."
               (%post transport method params :timeout timeout :id id :notify notify)))
           (when (eql status 405)
             (%unsupported transport status)))
-        (when (and (<= 200 status 299) (%sse-content-type-p ctype)
+        (when (and success (%sse-content-type-p ctype)
                    (%legacy-endpoint-event-p (ignore-errors (%sse-events text))))
           (%unsupported transport status)))
-      (cond
-        ((<= 200 status 299)
-         (setf (transport-established transport) t)
-         (if notify
-             t
-             (%call-result transport method
-                           (if (%sse-content-type-p ctype)
-                               (%handle-sse-body transport text id)
-                               text))))
-        (t (%http-error status text ctype))))))
+      (unless success
+        (%http-error status text rpc-error))
+      (setf (transport-established transport) t)
+      (if notify
+          t
+          (%call-result transport method
+                        (if (%sse-content-type-p ctype)
+                            (%handle-sse-body transport text id)
+                            text))))))
 
 ;;; 0.8.0 (#11): the GET stream and legacy HTTP+SSE. A SERVER-STREAM is a GET
 ;;; event stream read by its own thread (concurrency-protocol); its events are
@@ -1071,7 +1100,8 @@ non-2xx answer → its JSON-RPC error when the body is one (0.8.1), else RPC-ERR
          (status (http-protocol:response-status res))
          (text (%body-string res)))
     (unless (<= 200 status 299)
-      (%http-error status text (http-protocol:response-header res "content-type")))
+      (%http-error status text
+                   (%error-message text (http-protocol:response-header res "content-type"))))
     t))
 
 (defun %legacy-send (transport method params &key timeout id notify)

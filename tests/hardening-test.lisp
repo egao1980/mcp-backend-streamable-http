@@ -117,6 +117,76 @@
       (ok (eql rpc-protocol:+internal-error+ (and (integerp (first res)) (%error-code res))))
       (ok (not (search "passwd" (format nil "~a" (third res))))))))
 
+;;; 0.9.0 (#35): the answers to failures
+
+(defun %versioned-body (method version &key (id 7) (params '()))
+  "A request whose _meta names VERSION."
+  (let ((object (apply #'mcp-protocol:json-object params)))
+    (setf (gethash "_meta" object)
+          (mcp-protocol:json-object
+           "io.modelcontextprotocol/protocolVersion" version
+           "io.modelcontextprotocol/clientCapabilities" (mcp-protocol:json-object)))
+    (rpc-protocol:encode-request method object :id id)))
+
+(defun %versioned-env (method version &rest keys)
+  "The POST of %VERSIONED-BODY with the headers 2026-07-28 requires."
+  (let* ((env (%env :host "127.0.0.1:8080"
+                    :body (apply #'%versioned-body method version keys)))
+         (headers (getf env :headers))
+         (params (getf keys :params)))
+    (setf (gethash "mcp-protocol-version" headers) version
+          (gethash "mcp-method" headers) method)
+    (let ((name (loop for (k v) on params by #'cddr
+                      when (member k '("name" "uri") :test #'string=) return v)))
+      (when name (setf (gethash "mcp-name" headers) name)))
+    env))
+
+(deftest-parametrize error-statuses
+    ((method version status code) :ids ("unknown-modern" "unknown-legacy" "unsupported-version")
+     ("nope/nope" "2026-07-28" 404 -32601)
+     ("nope/nope" "2025-11-25" 200 -32601)
+     ("tools/list" "1999-01-01" 400 -32022))
+  (let ((res (funcall (mcp-backend-streamable-http:make-mcp-app (%plain-server))
+                      (%versioned-env method version))))
+    (ok (eql status (first res)))
+    (ok (eql code (%error-code res)))))
+
+(deftest a-failed-notification-gets-no-response
+  (let* ((res (funcall (mcp-backend-streamable-http:make-mcp-app (%plain-server))
+                       (%env :host "127.0.0.1:8080"
+                             :body (rpc-protocol:encode-notification
+                                    "notifications/nope" (mcp-protocol:json-object)))))
+         (msg (rpc-protocol:decode-message (first (third res)))))
+    (ok (eql 400 (first res)))
+    (ok (eql -32601 (gethash "code" (gethash "error" msg))))
+    (ng (nth-value 1 (gethash "id" msg)) "no id, not null")))
+
+(deftest-parametrize progress-before-an-error-is-sent
+    ((condition code)
+     ((make-condition 'mcp-protocol:mcp-error :code -32050 :message "m") -32050)
+     ((make-condition 'rpc-protocol:rpc-error :code -32051 :message "r") -32051)
+     ((make-condition 'simple-error :format-control "x") -32603))
+  (let ((server (%plain-server))
+        (env (%versioned-env "resources/read" "2026-07-28" :id 5 :params '("uri" "memo://x"))))
+    ;; A tool's own error is a result (isError); a resource handler's is not.
+    (mcp-protocol:register-resource
+     server (mcp-protocol:make-mcp-resource
+             "memo://x" :name "x"
+             :handler (lambda (uri)
+                        (declare (ignore uri))
+                        (mcp-protocol:send-progress server 1 :progress-token "p1")
+                        (error condition))))
+    (setf (gethash "accept" (getf env :headers)) "application/json, text/event-stream")
+    (let* ((res (funcall (mcp-backend-streamable-http:make-mcp-app server) env))
+           (events (mapcar (lambda (chunk)
+                             (rpc-protocol:decode-message
+                              (sse-protocol:sse-event-data (sse-protocol:decode-sse-block chunk))))
+                           (third res))))
+      (ok (eql 200 (first res)))
+      (ok (equal "notifications/progress" (gethash "method" (first events))))
+      (ok (eql code (gethash "code" (gethash "error" (second events)))))
+      (ok (eql 5 (gethash "id" (second events)))))))
+
 ;;; #24 Content-Type: http-server-protocol :require-type
 
 (deftest-parametrize post-content-type

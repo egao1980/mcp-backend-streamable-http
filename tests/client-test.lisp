@@ -298,6 +298,22 @@ data: /messages?session=1
       (mcp-protocol:mcp-error (c)
         (ok (search "404" (princ-to-string c)))))))
 
+(deftest-parametrize a-json-rpc-error-body-is-not-probed
+    ((status) (404) (405))
+  ;; 0.9.0 (#35): only a server of this transport answers with a JSON-RPC error.
+  (with-loopback (backend (lambda (env)
+                            (let ((msg (rpc-protocol:decode-message (getf env :raw-body))))
+                              (list status '(:content-type "application/json")
+                                    (list (rpc-protocol:encode-error-response
+                                           rpc-protocol:+method-not-found+ "no such method"
+                                           :id (gethash "id" msg)))))))
+    (handler-case (progn (mcp-protocol:list-tools (%connect :era :modern))
+                    (ok nil "must fail"))
+      (mcp-protocol:mcp-error (c)
+        (ok (eql rpc-protocol:+method-not-found+ (mcp-protocol:mcp-error-code c)))))
+    (ok (equal '(:post) (mapcar (lambda (r) (getf r :method)) (loopback-requests backend)))
+        "no GET probe")))
+
 (deftest a-405-after-the-session-started-is-an-rpc-error
   (let ((established nil))
     (with-loopback (backend (let ((app (%busy-app)))

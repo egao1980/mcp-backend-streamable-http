@@ -72,6 +72,27 @@ Server MUST-gaps:
 (rpc-protocol:rpc-close (mcp-protocol:mcp-client-transport client))
 ```
 
+## Tool parameters in headers (0.9.0)
+
+A tool of a 2026-07-28 server may mark a parameter with `x-mcp-header` in its `inputSchema`, so gateways can route on it:
+
+```lisp
+(mcp-protocol:make-mcp-tool
+ "execute_sql"
+ :input-schema (mcp-protocol:json-object
+                "type" "object"
+                "properties" (mcp-protocol:json-object
+                              "region" (mcp-protocol:json-object
+                                        "type" "string" "x-mcp-header" "Region")))
+ :handler #'execute-sql)
+;; (call-tool client "execute_sql" {region: "us-west1"}) → Mcp-Param-Region: us-west1
+```
+
+- **Client.** `list-tools` remembers the marks; `call-tool` sends one `Mcp-Param-*` header per marked argument that is there and not null (integers in decimal, `true` / `false`, Base64 for text that is not plain ASCII). A call before `list-tools`, or after the definition changed, is refused by the server; the client then reads `tools/list` and sends it once more. An integer of 2^53 or more in a marked parameter is an error.
+- A tool with an invalid mark (not a header name, there twice, on a `number` or an object, below `items`, `oneOf`, `$defs` …) is left out of `list-tools`, with a warning in the log.
+- **Server.** A modern `tools/call` whose `Mcp-Param-*` header is missing, malformed, different from the argument, or without one → `-32020`, HTTP 400. Integers compare as numbers (`42.0` is `42`).
+- `:headers` cannot set `Mcp-Param-*`. Older protocol versions neither send nor check them.
+
 ## Client sessions (0.9.0)
 
 - A 404 to a request that carried `Mcp-Session-Id` signals as before and forgets the id: `(mcp-protocol:mcp-initialize client)` on the same client opens a new session, its handlers kept. `initialize` never carries an id.

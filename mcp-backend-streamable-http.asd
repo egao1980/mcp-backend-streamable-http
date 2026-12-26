@@ -35,6 +35,7 @@
   :serial t
   :pathname "src"
   :components ((:file "package")
+               (:file "headers")
                (:file "backend"))
   :in-order-to ((test-op (test-op "mcp-backend-streamable-http/tests"))))
 
@@ -56,7 +57,9 @@
                (:file "shared-test")
                (:file "auth-test")
                (:file "serve-test")
-               (:file "stream-test"))
+               (:file "stream-test")
+               ;; 0.9.0 (#41)
+               (:file "param-header-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

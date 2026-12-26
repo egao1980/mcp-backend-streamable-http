@@ -236,42 +236,6 @@ the test, or a principal on one side only, refuses. Two anonymous callers (no
 ;;; =?base64?<UTF-8 in Base64>?=. The older versions define no Mcp-Method or
 ;;; Mcp-Name; when such a request has them they are compared all the same.
 
-(defun %header-text-p (string)
-  "True when STRING has only visible ASCII, spaces and tabs."
-  (every (lambda (char) (or (char<= #\Space char #\~) (char= char #\Tab))) string))
-
-(defun %base64-sentinel-p (string)
-  (and (uiop:string-prefix-p "=?base64?" string)
-       (uiop:string-suffix-p string "?=")))
-
-(defun %encode-header-value (string)
-  "STRING as a header value: itself, or the Base64 sentinel when it is not safe."
-  (if (and (%header-text-p string)
-           (string= string (string-trim '(#\Space #\Tab) string))
-           (not (%base64-sentinel-p string)))
-      string
-      (format nil "=?base64?~a?="
-              (encoding-protocol:encode (encoding-protocol:encode-utf-8 string)
-                                        :encoding :base64))))
-
-(defun %decode-header-value (value)
-  "The string VALUE stands for, or NIL when it is malformed."
-  (cond
-    ((not (%header-text-p value)) nil)
-    ((%base64-sentinel-p value)
-     (let ((start (length "=?base64?")) (end (- (length value) (length "?="))))
-       (and (<= start end)
-            (handler-case
-                (encoding-protocol:decode-utf-8-strict
-                 (encoding-protocol:decode (subseq value start end) :encoding :base64))
-              (encoding-protocol:encoding-error () nil)))))
-    (t value)))
-
-(defun %param-string (params key)
-  (when (hash-table-p params)
-    (let ((v (gethash key params)))
-      (and (stringp v) v))))
-
 (defun %body-version (params)
   "The protocol version string PARAMS' _meta names, or NIL."
   (%param-string (mcp-protocol:param params "_meta")
@@ -317,6 +281,26 @@ JSON-RPC body, or a modern request lacks one; else NIL. A notification needs non
       (check "Mcp-Method" (http-server-protocol:request-header env "mcp-method") method)
       (check "Mcp-Name" (and name (or (%decode-header-value name) "")) body-name))
     nil))
+
+(defun %check-param-headers (server env params id)
+  "0.9.0 (#41): HeaderMismatch when an Mcp-Param-* header of the tool a modern
+tools/call names disagrees with the arguments or is missing; else NIL."
+  (let* ((name (%param-string params "name"))
+         (tool (find name (mcp-protocol:list-tools server)
+                     :key #'mcp-protocol:mcp-tool-name :test #'equal))
+         (arguments (mcp-protocol:param params "arguments")))
+    (multiple-value-bind (marks problem)
+        (and tool (%marked-params (mcp-protocol:mcp-tool-input-schema tool)))
+      (when problem
+        ;; The tool is the server author's; conforming clients do not list it.
+        (log-protocol:warn "tool with an invalid x-mcp-header" :tool name :reason problem))
+      (loop for (header-name . path) in marks
+            for header = (concatenate 'string "Mcp-Param-" header-name)
+            for wrong = (multiple-value-call #'%param-header-problem
+                                             (http-server-protocol:request-header env header)
+                                             (%param-value arguments path))
+            when wrong
+              return (%header-mismatch id (format nil "~a ~a" header wrong))))))
 
 ;;; 0.9.0 (#35): one place builds the answer to a dispatched method, for success
 ;;; and error alike, from the encoded response, the notifications sent on the way
@@ -470,7 +454,11 @@ NIL when it went out through RESPONDER (%RUN-METHOD)."
          (params (if (hash-table-p raw-params) raw-params (mcp-protocol:json-object)))
          (id-present (nth-value 1 (gethash "id" msg)))
          (id (gethash "id" msg)))
-    (let ((mismatch (%check-mcp-headers env method params id id-present)))
+    (let ((mismatch (or (%check-mcp-headers env method params id id-present)
+                        (and id-present
+                             (string= method "tools/call")
+                             (%modern-request-p env method params)
+                             (%check-param-headers server env params id)))))
       (when mismatch
         (return-from %answer-message mismatch)))
     (labels ((run () (%run-method server env method params id id-present responder))
@@ -673,6 +661,9 @@ for INITIALIZE: its session id is a header, known only at the end."
                :documentation "(lambda (method params)) → result, for requests in an SSE response.")
    (established :initform nil :accessor transport-established
                 :documentation "True after the first 2xx response.")
+   ;; 0.9.0 (#41)
+   (tool-marks :initform (make-hash-table :test 'equal) :reader %transport-tool-marks
+               :documentation "Tool name → its %MARKED-PARAMS, from tools/list; under LOCK.")
    ;; 0.8.0 (#11)
    (kind :initform :streamable-http :accessor %transport-kind
          :documentation ":STREAMABLE-HTTP, or :SSE once a legacy probe found an endpoint.")
@@ -690,6 +681,10 @@ for INITIALIZE: its session id is a header, known only at the end."
   '("content-type" "accept" "mcp-protocol-version" "mcp-method" "mcp-name" "mcp-session-id")
   "Headers the transport sets itself; :HEADERS cannot override them.")
 
+(defun %mcp-header-p (name)
+  (or (member name +mcp-header-names+ :test #'string-equal)
+      (uiop:string-prefix-p "mcp-param-" (string-downcase name))))
+
 (defun %normalize-headers (headers)
   "HEADERS (alist or hash table of strings) → an alist, MCP headers removed, in order."
   (let ((pairs (cond ((null headers) '())
@@ -702,7 +697,7 @@ for INITIALIZE: its session id is a header, known only at the end."
           do (check-type pair cons)
              (check-type (car pair) string)
              (check-type (cdr pair) string)
-          unless (member (car pair) +mcp-header-names+ :test #'string-equal)
+          unless (%mcp-header-p (car pair))
             collect (cons (car pair) (cdr pair)))))
 
 (defun make-streamable-http-rpc-transport
@@ -853,24 +848,72 @@ last other response, or NIL. The caller closes BODY."
                  (setf last-response msg))))
     last-response))
 
+;;; 0.9.0 (#41): tool parameters marked with x-mcp-header. The marks come with
+;;; tools/list; a tools/call mirrors the marked arguments into Mcp-Param-* headers.
+;;; For 2026-07-28 requests only, older versions do not know the mark.
+
+(defun %modern-params-p (params)
+  (mcp-protocol:modern-protocol-version-p (%body-version params)))
+
+(defun %tool-marks (transport name)
+  (concurrency-protocol:with-lock ((%transport-lock transport))
+    (gethash name (%transport-tool-marks transport))))
+
+(defun %take-tool-marks (transport result)
+  "Remember the marks of the tools in RESULT, a tools/list result, and take the
+tools with an invalid mark out of it."
+  (let ((tools (mcp-protocol:param result "tools")))
+    (when (typep tools '(and sequence (not string)))
+      (flet ((acceptable-p (tool)
+               (let ((name (mcp-protocol:param tool "name")))
+                 (multiple-value-bind (marks problem)
+                     (%marked-params (mcp-protocol:param tool "inputSchema"))
+                   (when problem
+                     (log-protocol:warn "tool left out of tools/list"
+                                        :tool name :reason problem))
+                   (concurrency-protocol:with-lock ((%transport-lock transport))
+                     (if marks
+                         (setf (gethash name (%transport-tool-marks transport)) marks)
+                         (remhash name (%transport-tool-marks transport))))
+                   (null problem)))))
+        (setf (gethash "tools" result) (remove-if-not #'acceptable-p tools))))
+    result))
+
+(defun %tool-param-headers (transport method params)
+  "The Mcp-Param-* headers of a modern tools/call."
+  (when (and (string= method "tools/call") (%modern-params-p params))
+    (%param-headers (%tool-marks transport (%param-string params "name"))
+                    (mcp-protocol:param params "arguments"))))
+
+(defun %wire-version (transport method params)
+  "The MCP-Protocol-Version of a request, or NIL to send none: the version its body
+names (0.9.0, #34), else the negotiated one. A body that names none is not a
+2026-07-28 request, whatever TRANSPORT was made for."
+  (or (%body-version params)
+      (if (string= method "initialize")
+          (%param-string params "protocolVersion")
+          (let ((version (transport-protocol-version transport)))
+            (unless (mcp-protocol:modern-protocol-version-p version)
+              version)))))
+
 (defun %mcp-headers (transport method &optional params)
   (let ((headers `(("content-type" . "application/json")
                    ("accept" . "application/json, text/event-stream")
-                   ;; 0.9.0 (#34): the version the body names
-                   ("MCP-Protocol-Version" . ,(or (%body-version params)
-                                                  (and (string= method "initialize")
-                                                       (%param-string params "protocolVersion"))
-                                                  (transport-protocol-version transport)))
                    ("Mcp-Method" . ,method)
                    ("Mcp-Name" . ,(%encode-header-value
                                    (or (%body-name method params)
                                        (transport-mcp-name transport))))))
+        (version (%wire-version transport method params))
         (sid (transport-session-id transport)))
+    (when version
+      (push (cons "MCP-Protocol-Version" version) headers))
     ;; 0.9.0 (#37): INITIALIZE opens a session, so it never names one.
     (when (and sid (string/= method "initialize"))
       (push (cons "Mcp-Session-Id" sid) headers))
     ;; 0.4.0: the caller's headers after the MCP ones (none of them an MCP header).
-    (append headers (transport-headers transport))))
+    (append headers
+            (%tool-param-headers transport method params)
+            (transport-headers transport))))
 
 (defun %store-session (transport method response)
   "Take the session id of RESPONSE, a 2xx answer to METHOD. INITIALIZE replaces the
@@ -932,9 +975,12 @@ backend streams (:WANT-STREAM T), and the caller closes it."
   (telemetry-protocol:with-span ((%span-name method params)
                                  :kind :client
                                  :attributes (%span-attributes method params id))
-    (if (eq :sse (%transport-kind transport))
-        (%legacy-send transport method params :timeout timeout :id id :notify notify)
-        (%streamable-send transport method params :timeout timeout :id id :notify notify))))
+    (let ((result (if (eq :sse (%transport-kind transport))
+                      (%legacy-send transport method params :timeout timeout :id id :notify notify)
+                      (%streamable-send transport method params :timeout timeout :id id :notify notify))))
+      (if (and (string= method "tools/list") (%modern-params-p params))
+          (%take-tool-marks transport result)
+          result))))
 
 (defun %error-message (text content-type)
   "The JSON-RPC error message in TEXT, a non-2xx answer's body, or NIL. Only a
@@ -1313,11 +1359,47 @@ response comes on the stream. TIMEOUT bounds the POST and the wait."
   (concurrency-protocol:with-lock ((%transport-lock transport))
     (incf (transport-next-id transport))))
 
+(defparameter +max-tool-pages+ 100
+  "Pages of tools/list read to find one tool's marks.")
+
+(defun %refresh-tool-marks (transport params timeout)
+  "Read tools/list until it names the tool PARAMS call. → true when its marks are not
+the ones the refused call was sent with."
+  (let* ((name (%param-string params "name"))
+         (before (%tool-marks transport name))
+         (cursor :omit))
+    (loop repeat +max-tool-pages+
+          do (let ((page (%post transport "tools/list"
+                                (mcp-protocol:json-object
+                                 "_meta" (mcp-protocol:param params "_meta")
+                                 "cursor" cursor)
+                                :timeout timeout :id (%next-id transport))))
+               (setf cursor (%param-string page "nextCursor"))
+               (when (or (null cursor)
+                         (find name (mcp-protocol:param page "tools")
+                               :key (lambda (tool) (mcp-protocol:param tool "name"))
+                               :test #'equal))
+                 (return))))
+    (not (equal before (%tool-marks transport name)))))
+
+(defun %call-tool (transport params timeout id)
+  "A modern tools/call. Refused for its headers, it reads the tool's definition again
+and is sent once more when the marks have changed (or were never read)."
+  (flet ((call () (%post transport "tools/call" params :timeout timeout :id id)))
+    (handler-case (call)
+      (rpc-protocol:rpc-error (c)
+        (if (and (eql mcp-protocol:+mcp-error-header-mismatch+
+                      (rpc-protocol:rpc-error-code c))
+                 (%refresh-tool-marks transport params timeout))
+            (call)
+            (error c))))))
+
 (defmethod rpc-protocol:backend-rpc-call
     ((transport streamable-http-rpc-transport) method params &key timeout id)
-  (%post transport method params
-         :timeout timeout
-         :id (or id (%next-id transport))))
+  (let ((id (or id (%next-id transport))))
+    (if (and (string= method "tools/call") (%modern-params-p params))
+        (%call-tool transport params timeout id)
+        (%post transport method params :timeout timeout :id id))))
 
 (defmethod rpc-protocol:backend-rpc-notify
     ((transport streamable-http-rpc-transport) method params)

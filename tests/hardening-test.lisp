@@ -4,16 +4,30 @@
 ;;; request object (#17), and mcp-protocol 0.8.0 sessions per Mcp-Session-Id
 ;;; (#18). The app is called with Clack envs; no socket.
 
-(defun %env (&key (method :post) body host origin session (port 8080)
+(defun %set-metadata-headers (headers body)
+  "0.9.0 (#34): the headers 2026-07-28 requires, when BODY is such a request."
+  (let* ((msg (ignore-errors (rpc-protocol:decode-message body)))
+         (params (and (hash-table-p msg) (gethash "params" msg)))
+         (meta (and (hash-table-p params) (gethash "_meta" params)))
+         (version (and (hash-table-p meta)
+                       (gethash "io.modelcontextprotocol/protocolVersion" meta))))
+    (when version
+      (setf (gethash "mcp-protocol-version" headers) version
+            (gethash "mcp-method" headers) (gethash "method" msg))
+      (let ((name (or (gethash "name" params) (gethash "uri" params))))
+        (when name (setf (gethash "mcp-name" headers) name))))))
+
+(defun %env (&key (method :post) (body (%discover-body)) host origin session (port 8080)
                (scheme "http") (content-type "application/json"))
   (let ((h (make-hash-table :test 'equal)))
     (setf (gethash "accept" h) "application/json")
     (when host (setf (gethash "host" h) host))
     (when origin (setf (gethash "origin" h) origin))
     (when session (setf (gethash "mcp-session-id" h) session))
+    (%set-metadata-headers h body)
     (list* :request-method method :path-info "/" :url-scheme scheme
            :server-name "127.0.0.1" :server-port port
-           :raw-body (or body (%discover-body)) :headers h
+           :raw-body body :headers h
            (and content-type (list :content-type content-type)))))
 
 (defun %plain-server ()
@@ -116,6 +130,124 @@
       (ok (eql 200 (first res)) (format nil "got ~s" (first res)))
       (ok (eql rpc-protocol:+internal-error+ (and (integerp (first res)) (%error-code res))))
       (ok (not (search "passwd" (format nil "~a" (third res))))))))
+
+;;; 0.9.0 (#35): the answers to failures
+
+(defun %versioned-body (method version &key (id 7) (params '()))
+  "A request whose _meta names VERSION."
+  (let ((object (apply #'mcp-protocol:json-object params)))
+    (setf (gethash "_meta" object)
+          (mcp-protocol:json-object
+           "io.modelcontextprotocol/protocolVersion" version
+           "io.modelcontextprotocol/clientCapabilities" (mcp-protocol:json-object)))
+    (rpc-protocol:encode-request method object :id id)))
+
+(defun %versioned-env (method version &rest keys)
+  "The POST of %VERSIONED-BODY."
+  (%env :host "127.0.0.1:8080" :body (apply #'%versioned-body method version keys)))
+
+(deftest-parametrize error-statuses
+    ((method version status code) :ids ("unknown-modern" "unknown-legacy" "unsupported-version")
+     ("nope/nope" "2026-07-28" 404 -32601)
+     ("nope/nope" "2025-11-25" 200 -32601)
+     ("tools/list" "1999-01-01" 400 -32022))
+  (let ((res (funcall (mcp-backend-streamable-http:make-mcp-app (%plain-server))
+                      (%versioned-env method version))))
+    (ok (eql status (first res)))
+    (ok (eql code (%error-code res)))))
+
+(deftest a-failed-notification-gets-no-response
+  (let* ((res (funcall (mcp-backend-streamable-http:make-mcp-app (%plain-server))
+                       (%env :host "127.0.0.1:8080"
+                             :body (rpc-protocol:encode-notification
+                                    "notifications/nope" (mcp-protocol:json-object)))))
+         (msg (rpc-protocol:decode-message (first (third res)))))
+    (ok (eql 400 (first res)))
+    (ok (eql -32601 (gethash "code" (gethash "error" msg))))
+    (ng (nth-value 1 (gethash "id" msg)) "no id, not null")))
+
+;;; 0.9.0 (#34): the metadata headers
+
+(defun %named-tool-server ()
+  (let ((server (%plain-server)))
+    (dolist (name (list "work" "wörk") server)
+      (mcp-protocol:register-tool
+       server (mcp-protocol:make-mcp-tool
+               name :handler (lambda (args) (declare (ignore args)) "ran"))))))
+
+(deftest-parametrize metadata-headers
+    ((tool header value expected)
+     :ids ("plain" "base64" "base64-of-another" "bad-base64" "empty-base64" "raw-non-ascii"
+           "wrong-case-name" "wrong-case-method" "no-name" "no-method" "no-version"
+           "other-version")
+     ("work" "mcp-name" "work" 200)
+     ("wörk" "mcp-name" "=?base64?d8O2cms=?=" 200)
+     ("work" "mcp-name" "=?base64?d8O2cms=?=" 400)
+     ("work" "mcp-name" "=?base64?!!?=" 400)
+     ("work" "mcp-name" "=?base64?=" 400)
+     ("wörk" "mcp-name" "wörk" 400)
+     ("work" "mcp-name" "WORK" 400)
+     ("work" "mcp-method" "Tools/Call" 400)
+     ("work" "mcp-name" nil 400)
+     ("work" "mcp-method" nil 400)
+     ("work" "mcp-protocol-version" nil 400)
+     ("work" "mcp-protocol-version" "2025-11-25" 400))
+  (let* ((env (%versioned-env "tools/call" "2026-07-28" :params (list "name" tool)))
+         (headers (getf env :headers)))
+    (if value
+        (setf (gethash header headers) value)
+        (remhash header headers))
+    (let ((res (funcall (mcp-backend-streamable-http:make-mcp-app (%named-tool-server)) env)))
+      (ok (eql expected (first res)))
+      (when (eql expected 400)
+        (ok (eql mcp-protocol:+mcp-error-header-mismatch+ (%error-code res)))))))
+
+(deftest a-modern-header-needs-a-modern-body
+  (let ((env (%env :host "127.0.0.1:8080" :body (%whoami-body))))
+    (setf (gethash "mcp-protocol-version" (getf env :headers)) "2026-07-28"
+          (gethash "mcp-method" (getf env :headers)) "tools/call"
+          (gethash "mcp-name" (getf env :headers)) "whoami")
+    (ok (eql 400 (first (funcall (mcp-backend-streamable-http:make-mcp-app (%whoami-server))
+                                 env))))))
+
+(deftest a-resource-uri-is-what-mcp-name-is-checked-against
+  ;; a stray "name" param must not stand in for the URI
+  (let ((env (%versioned-env "resources/read" "2026-07-28"
+                             :params '("uri" "memo://secret" "name" "memo://open"))))
+    (setf (gethash "mcp-name" (getf env :headers)) "memo://open")
+    (ok (eql 400 (first (funcall (mcp-backend-streamable-http:make-mcp-app (%plain-server))
+                                 env))))))
+
+(deftest older-requests-need-no-metadata-headers
+  (let ((env (%env :host "127.0.0.1:8080" :body (%whoami-body))))
+    (ok (eql 200 (first (funcall (mcp-backend-streamable-http:make-mcp-app (%whoami-server))
+                                 env))))))
+
+(deftest-parametrize progress-before-an-error-is-sent
+    ((condition code)
+     ((make-condition 'mcp-protocol:mcp-error :code -32050 :message "m") -32050)
+     ((make-condition 'rpc-protocol:rpc-error :code -32051 :message "r") -32051)
+     ((make-condition 'simple-error :format-control "x") -32603))
+  (let ((server (%plain-server))
+        (env (%versioned-env "resources/read" "2026-07-28" :id 5 :params '("uri" "memo://x"))))
+    ;; A tool's own error is a result (isError); a resource handler's is not.
+    (mcp-protocol:register-resource
+     server (mcp-protocol:make-mcp-resource
+             "memo://x" :name "x"
+             :handler (lambda (uri)
+                        (declare (ignore uri))
+                        (mcp-protocol:send-progress server 1 :progress-token "p1")
+                        (error condition))))
+    (setf (gethash "accept" (getf env :headers)) "application/json, text/event-stream")
+    (let* ((res (funcall (mcp-backend-streamable-http:make-mcp-app server) env))
+           (events (mapcar (lambda (chunk)
+                             (rpc-protocol:decode-message
+                              (sse-protocol:sse-event-data (sse-protocol:decode-sse-block chunk))))
+                           (third res))))
+      (ok (eql 200 (first res)))
+      (ok (equal "notifications/progress" (gethash "method" (first events))))
+      (ok (eql code (gethash "code" (gethash "error" (second events)))))
+      (ok (eql 5 (gethash "id" (second events)))))))
 
 ;;; #24 Content-Type: http-server-protocol :require-type
 
@@ -237,3 +369,59 @@
          (res (funcall app (%env :host "127.0.0.1:8080" :body (%initialize-body 1)))))
     (ok (eql 200 (first res)))
     (ok (null (getf (second res) :mcp-session-id)))))
+
+;;; 0.9.0 (#39): log lines and spans
+
+(defun %failing-server ()
+  (let ((server (%plain-server)))
+    (mcp-protocol:register-resource
+     server (mcp-protocol:make-mcp-resource
+             "memo://boom" :name "boom"
+             :handler (lambda (uri) (declare (ignore uri)) (error "disk is full"))))
+    (mcp-protocol:register-tool
+     server (mcp-protocol:make-mcp-tool
+             "boom" :handler (lambda (args) (declare (ignore args)) (error "no such file"))))
+    server))
+
+(deftest a-server-fault-is-logged-once
+  (with-log-text (text)
+    (let ((res (%post (mcp-backend-streamable-http:make-mcp-app (%failing-server)) nil
+                      "resources/read" (mcp-protocol:json-object "uri" "memo://boom"))))
+      (ok (search "internal error" (first (third res))))
+      (ng (search "disk" (first (third res))))
+      (ok (eql 1 (%count-of "disk is full" (text))))
+      (ok (search "ERROR" (text)))
+      (ok (search "resources/read" (text)))
+      (ng (search "memo://boom" (text)) "no params"))))
+
+(deftest a-tool-error-and-refusals-are-logged
+  (with-log-text (text)
+    (%post (mcp-backend-streamable-http:make-mcp-app (%failing-server)) nil
+           "tools/call" (mcp-protocol:json-object "name" "boom"))
+    (ok (search "tool=boom" (text)))
+    (%post (%session-app (%plain-server)) "s-secret" "tools/list" (mcp-protocol:json-object))
+    (ok (search "status=404" (text)))
+    (ng (search "s-secret" (text)) "a session id is a credential")
+    (%post (%auth-app) nil "tools/list" (mcp-protocol:json-object))
+    (ok (search "status=401" (text)))
+    (let ((app (%session-app (make-instance 'mcp-protocol:mcp-server
+                                            :name "n" :version "1" :max-sessions 1))))
+      (dotimes (i 2)
+        (funcall app (%env :host "127.0.0.1:8080" :body (%initialize-body i))))
+      (ok (eql 1 (%count-of "opened no session" (text)))))))
+
+(deftest methods-run-in-a-span
+  (let ((telemetry-protocol:*telemetry-backend*
+          (telemetry-protocol:make-recording-telemetry-backend))
+        (app (mcp-backend-streamable-http:make-mcp-app (%failing-server))))
+    (%post app nil "tools/call" (mcp-protocol:json-object "name" "boom"))
+    (%post app nil "resources/read" (mcp-protocol:json-object "uri" "memo://boom"))
+    (let* ((spans (telemetry-protocol:recorded-spans telemetry-protocol:*telemetry-backend*))
+           (tool (find "tools/call boom" spans
+                       :key #'telemetry-protocol:telemetry-span-name :test #'equal))
+           (read (find "resources/read" spans
+                       :key #'telemetry-protocol:telemetry-span-name :test #'equal)))
+      (ok (eq :server (telemetry-protocol:telemetry-span-kind tool)))
+      (ok (search "tool_error"
+                  (prin1-to-string (telemetry-protocol:telemetry-span-attributes tool))))
+      (ok (eq :error (telemetry-protocol:telemetry-span-status read))))))

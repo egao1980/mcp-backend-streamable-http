@@ -76,23 +76,35 @@ POSTed there: the caller's headers would go with it."))
 (defun use-streamable-http-mcp-backend ()
   (setf mcp-protocol:*mcp-backend* (make-streamable-http-mcp-backend)))
 
-(defun %header (env name)
-  (let ((headers (getf env :headers)))
-    (cond
-      ((hash-table-p headers)
-       (or (gethash name headers)
-           (gethash (string-downcase name) headers)))
-      ((listp headers)
-       (cdr (assoc name headers :test #'string-equal)))
-      (t nil))))
+;;; 0.9.0 (#39): what fails out of the caller's sight is logged (log-protocol,
+;;; logger MCP-BACKEND-STREAMABLE-HTTP): server faults at :ERROR; dropped messages
+;;; and failed deliveries at :WARN; refusals and a stream's end at :INFO. Never a
+;;; token, a principal, params or a session id. One telemetry span per method the
+;;; server runs and per call the client makes.
+
+(defun %condition-text (condition)
+  (format nil "~a: ~a" (type-of condition) condition))
+
+(defun %call-tool-name (method params)
+  "The tool a tools/call names, or NIL."
+  (and (string= method "tools/call") (%param-string params "name")))
+
+(defun %span-name (method params)
+  (format nil "~a~@[ ~a~]" method (%call-tool-name method params)))
+
+(defun %span-attributes (method params id)
+  "Names from OpenTelemetry's MCP conventions."
+  (let ((tool (%call-tool-name method params))
+        (version (%body-version params)))
+    `("mcp.method.name" ,method
+      ,@(when id `("jsonrpc.request.id" ,(princ-to-string id)))
+      ,@(when version `("mcp.protocol.version" ,version))
+      ,@(when tool `(,telemetry-protocol:+gen-ai-tool-name+ ,tool)))))
 
 (defun %wants-sse (env)
-  (let ((accept (or (getf env :accept) (%header env "accept") "")))
+  (let ((accept (or (getf env :accept) (http-server-protocol:request-header env "accept") "")))
     (and (stringp accept)
          (search "text/event-stream" accept :test #'char-equal))))
-
-(defun %octets-to-string (octets)
-  (babel:octets-to-string octets :encoding :utf-8))
 
 ;;; 0.5.0 (#16): the Host / Origin guard against DNS rebinding.
 ;;; 0.5.1 (#20): it is MIDDLEWARE-CORS:WRAP-ORIGIN-GUARD (middleware-cors 0.4.0,
@@ -130,9 +142,10 @@ refuses as a request."
 ;;; Ids are capped by the server's :MAX-SESSIONS: past it initialize still
 ;;; succeeds, without an id.
 
-(defstruct (%sessions (:constructor %make-sessions (id-function timeout)))
+(defstruct (%sessions (:constructor %make-sessions (id-function timeout principal-test)))
   id-function
   timeout
+  principal-test
   (table (make-hash-table :test 'equal))
   (lock (concurrency-protocol:make-lock :name "mcp-http-sessions")))
 
@@ -157,13 +170,28 @@ refuses as a request."
     (dolist (id expired)
       (mcp-protocol:end-mcp-session server id))))
 
+(defun %same-principal-p (sessions opener caller)
+  "True when CALLER may use OPENER's session: :PRINCIPAL-TEST says so. An error in
+the test, or a principal on one side only, refuses. Two anonymous callers (no
+:AUTHENTICATE) are the same."
+  (if (and opener caller)
+      (handler-case (funcall (%sessions-principal-test sessions) opener caller)
+        (error (c)
+          (log-protocol:log-error "principal test failed, caller refused"
+                                  :condition (%condition-text c))
+          nil))
+      (and (null opener) (null caller))))
+
 (defun %touch-session (sessions id principal)
-  "T when ID is a live session opened by PRINCIPAL (EQUAL); its idle clock starts again."
-  (concurrency-protocol:with-lock ((%sessions-lock sessions))
-    (let ((entry (gethash id (%sessions-table sessions))))
-      (when (and entry (equal (cdr entry) principal))
-        (setf (car entry) (%now))
-        t))))
+  "T when ID is a live session PRINCIPAL may use; its idle clock starts again."
+  (flet ((entry () (gethash id (%sessions-table sessions))))
+    (let ((entry (concurrency-protocol:with-lock ((%sessions-lock sessions)) (entry))))
+      ;; The caller's test runs outside the lock.
+      (when (and entry (%same-principal-p sessions (cdr entry) principal))
+        (concurrency-protocol:with-lock ((%sessions-lock sessions))
+          (when (eq entry (entry))
+            (setf (car entry) (%now))
+            t))))))
 
 (defun %add-session (server sessions id principal)
   "Record ID as PRINCIPAL's session. NIL when SERVER's :MAX-SESSIONS ids are live."
@@ -193,105 +221,250 @@ refuses as a request."
       (error 'type-error :datum id :expected-type '(or null (satisfies %session-id-p))))
     id))
 
+(defun %json-answer (status message)
+  "STATUS with the JSON-RPC MESSAGE (encoded) as an application/json body."
+  (list status '(:content-type "application/json; charset=utf-8") (list message)))
+
 (defun %header-mismatch (id message)
-  (list 400
-        '(:content-type "application/json; charset=utf-8")
-        (list (rpc-protocol:encode-error-response
-               mcp-protocol:+mcp-error-header-mismatch+
-               message
-               :id id))))
+  (%json-answer 400 (rpc-protocol:encode-error-response
+                     mcp-protocol:+mcp-error-header-mismatch+ message :id id)))
 
-(defun %check-mcp-headers (env method params id)
-  "HeaderMismatch (-32020) / HTTP 400 when MCP-* disagrees with the JSON-RPC body."
-  (let ((h-ver (%header env "mcp-protocol-version"))
-        (h-method (%header env "mcp-method"))
-        (h-name (%header env "mcp-name"))
-        (b-ver (mcp-protocol:param (mcp-protocol:param params "_meta")
-                                   "io.modelcontextprotocol/protocolVersion"))
-        (b-name (or (mcp-protocol:param params "name")
-                    (mcp-protocol:param params "uri"))))
-    (cond
-      ((and h-ver b-ver (not (string-equal h-ver b-ver)))
-       (%header-mismatch id "MCP-Protocol-Version does not match _meta.protocolVersion"))
-      ((and h-method method (not (string-equal h-method method)))
-       (%header-mismatch id "Mcp-Method does not match JSON-RPC method"))
-      ((and h-name b-name (member method '("tools/call" "prompts/get" "resources/read")
-                                  :test #'string=)
-            (not (string-equal h-name b-name)))
-       (%header-mismatch id "Mcp-Name does not match tool/prompt name or resource URI"))
-      (t nil))))
+;;; 0.9.0 (#34): the request metadata headers of 2026-07-28. A proxy routes or
+;;; filters on them, so they must say what the body says: a modern request without
+;;; one, or with another value (case counts), answers 400 / -32020. Mcp-Name can
+;;; carry any string: one that is not plain visible ASCII goes as
+;;; =?base64?<UTF-8 in Base64>?=. The older versions define no Mcp-Method or
+;;; Mcp-Name; when such a request has them they are compared all the same.
 
-(defun %run-method (server env method params id id-present)
-  "Dispatch METHOD → (values RESPONSE OK-P)."
+(defun %body-version (params)
+  "The protocol version string PARAMS' _meta names, or NIL."
+  (%param-string (mcp-protocol:param params "_meta")
+                 "io.modelcontextprotocol/protocolVersion"))
+
+(defun %body-name (method params)
+  "What Mcp-Name mirrors: the tool or prompt name, or the resource URI; else NIL."
+  (cond ((member method '("tools/call" "prompts/get") :test #'string=)
+         (%param-string params "name"))
+        ((string= method "resources/read")
+         (%param-string params "uri"))))
+
+(defun %modern-request-p (env method params)
+  "True for a request of the stateless era (2026-07-28 on): its _meta or its
+MCP-Protocol-Version header says so. INITIALIZE belongs to the older versions."
+  (or (string= method "server/discover")
+      (and (string/= method "initialize")
+           (or (mcp-protocol:modern-protocol-version-p (%body-version params))
+               (mcp-protocol:modern-protocol-version-p
+                (http-server-protocol:request-header env "mcp-protocol-version"))))))
+
+(defun %check-mcp-headers (env method params id id-present)
+  "HeaderMismatch (-32020) / HTTP 400 when an MCP header disagrees with the
+JSON-RPC body, or a modern request lacks one; else NIL. A notification needs none."
+  (let ((required (and id-present (%modern-request-p env method params)))
+        (version (http-server-protocol:request-header env "mcp-protocol-version"))
+        (name (http-server-protocol:request-header env "mcp-name"))
+        (body-version (%body-version params))
+        (body-name (%body-name method params)))
+    (flet ((check (header value body-value)
+             (let ((problem (cond ((and value body-value)
+                                   (unless (string= value body-value)
+                                     "does not match the request body"))
+                                  ((not required) nil)
+                                  (body-value "is missing"))))
+               (when problem
+                 (return-from %check-mcp-headers
+                   (%header-mismatch (if id-present id :omit)
+                                     (format nil "~a ~a" header problem)))))))
+      (check "MCP-Protocol-Version" version
+             ;; a header that names a version the body does not is a mismatch too
+             (or body-version (and required "")))
+      (check "Mcp-Method" (http-server-protocol:request-header env "mcp-method") method)
+      (check "Mcp-Name" (and name (or (%decode-header-value name) "")) body-name))
+    nil))
+
+(defun %check-param-headers (server env params id)
+  "0.9.0 (#41): HeaderMismatch when an Mcp-Param-* header of the tool a modern
+tools/call names disagrees with the arguments or is missing; else NIL."
+  (let* ((name (%param-string params "name"))
+         (tool (find name (mcp-protocol:list-tools server)
+                     :key #'mcp-protocol:mcp-tool-name :test #'equal))
+         (arguments (mcp-protocol:param params "arguments")))
+    (multiple-value-bind (marks problem)
+        (and tool (%marked-params (mcp-protocol:mcp-tool-input-schema tool)))
+      (when problem
+        ;; The tool is the server author's; conforming clients do not list it.
+        (log-protocol:warn "tool with an invalid x-mcp-header" :tool name :reason problem))
+      (loop for (header-name . path) in marks
+            for header = (concatenate 'string "Mcp-Param-" header-name)
+            for wrong = (multiple-value-call #'%param-header-problem
+                                             (http-server-protocol:request-header env header)
+                                             (%param-value arguments path))
+            when wrong
+              return (%header-mismatch id (format nil "~a ~a" header wrong))))))
+
+;;; 0.9.0 (#35): one place builds the answer to a dispatched method, for success
+;;; and error alike, from the encoded response, the notifications sent on the way
+;;; and the status 2026-07-28 asks for. A notification is never answered with a
+;;; response: 202, or 400 with an error body that has no id. Requests of the older
+;;; versions keep 200 for -32601.
+
+(defun %condition-response (condition id)
+  "→ (values MESSAGE CODE), the encoded error response for CONDITION. Any
+other than an RPC-ERROR or MCP-ERROR is a server fault: its text (paths, values)
+stays on the server (0.5.0, #17)."
+  (typecase condition
+    (mcp-protocol:mcp-error
+     (let ((code (or (mcp-protocol:mcp-error-code condition) rpc-protocol:+internal-error+)))
+       (values (rpc-protocol:encode-error-response
+                code (or (mcp-protocol:mcp-error-message condition) "mcp error")
+                :id id :data (mcp-protocol:mcp-error-data condition))
+               code)))
+    (t
+     (values (rpc-protocol-json:encode-condition-response condition :id id)
+             (or (and (typep condition 'rpc-protocol:rpc-error)
+                      (rpc-protocol:rpc-error-code condition))
+                 rpc-protocol:+internal-error+)))))
+
+(defun %error-status (code modern)
+  "The HTTP status of an error response with CODE; MODERN: a 2026-07-28 request."
+  (cond
+    ((or (eql code mcp-protocol:+mcp-error-header-mismatch+)
+         (eql code mcp-protocol:+mcp-error-unsupported-protocol-version+))
+     400)
+    ((not modern) 200)
+    ((eql code mcp-protocol:+mcp-error-missing-client-capability+) 400)
+    ((eql code rpc-protocol:+method-not-found+) 404)
+    (t 200)))
+
+(defun %sse-event (data)
+  "DATA (an encoded JSON-RPC message) as the text of one SSE message event."
+  (sse-protocol:encode-sse-event (sse-protocol:make-sse-event :event "message" :data data)))
+
+;;; 0.9.0 (#38): the event stream of one answer. With a RESPONDER (Clack's delayed
+;;; response) the first notification sends the 200 and each one goes out as it is
+;;; sent; without one they are kept for the list body. A client that went away does
+;;; not stop the method: what it sends then is dropped.
+
+(defparameter +sse-headers+
+  '(:content-type "text/event-stream; charset=utf-8"
+    :cache-control "no-cache"
+    :x-accel-buffering "no"))
+
+(defstruct (%event-stream (:conc-name %events-) (:constructor %make-event-stream (responder)))
+  responder
+  (writer nil)                          ; the open streamed body
+  (closed nil)                          ; the answer is complete, or the client gone
+  (kept '())                            ; newest first, without a responder
+  ;; A tool's worker thread may notify too.
+  (lock (concurrency-protocol:make-lock :name "mcp-http-answer")))
+
+(defun %write-event (events data)
+  "Send DATA on the streamed body of EVENTS, opened when it is not yet. Call with
+the lock held."
   (handler-case
-      (let* ((sse (%wants-sse env))
-             (notes '())
-             (result (let ((mcp-protocol:*mcp-notifier*
-                             (lambda (note-method note-params)
-                               (when sse
-                                 (push (rpc-protocol:encode-notification note-method note-params)
-                                       notes)))))
-                       (mcp-protocol:dispatch-mcp-method server method params))))
+      (progn
+        (unless (%events-writer events)
+          (setf (%events-writer events)
+                (funcall (%events-responder events) (list 200 +sse-headers+))))
+        (funcall (%events-writer events) (%sse-event data)))
+    (error (c)
+      (setf (%events-closed events) t)
+      (log-protocol:info "client left the event stream" :condition (%condition-text c)))))
+
+(defun %send-event (events data)
+  "The notification DATA (encoded) of a running method."
+  (concurrency-protocol:with-lock ((%events-lock events))
+    (cond ((%events-closed events) nil)
+          ((%events-responder events) (%write-event events data))
+          (t (push data (%events-kept events))))))
+
+(defun %sse-answer (messages)
+  (list 200 +sse-headers+ (mapcar #'%sse-event messages)))
+
+(defun %finish-events (events message)
+  "End EVENTS with the response MESSAGE. → true when notifications went before
+it: then the second value is the Clack response, NIL when it is already sent."
+  (concurrency-protocol:with-lock ((%events-lock events))
+    (let ((open (or (%events-writer events) (%events-closed events)))
+          (kept (%events-kept events)))
+      (when (and open (not (%events-closed events)))
+        (%write-event events message))
+      (setf (%events-closed events) t)
+      (when (%events-writer events)
+        ;; the client may be gone
+        (ignore-errors (funcall (%events-writer events) "" :close t)))
+      (values (or open kept)
+              (and (not open) kept (%sse-answer (reverse (cons message kept))))))))
+
+(defun %dispatch (server method params id)
+  "MCP-PROTOCOL:DISPATCH-MCP-METHOD in a span. A tool's own error is a result
+(isError), not a condition: it is logged by the tool's name."
+  (telemetry-protocol:with-span ((%span-name method params)
+                                 :kind :server
+                                 :attributes (%span-attributes method params id))
+    (let ((result (mcp-protocol:dispatch-mcp-method server method params)))
+      (when (and (string= method "tools/call") (eq t (mcp-protocol:param result "isError")))
+        (telemetry-protocol:set-span-attribute
+         telemetry-protocol:*telemetry-backend* telemetry-protocol:*current-span*
+         telemetry-protocol:+error-type+ "tool_error")
+        (log-protocol:warn "tool answered with an error"
+                           :tool (%call-tool-name method params) :id id))
+      result)))
+
+(defun %run-method (server env method params id id-present &optional responder)
+  "Dispatch METHOD → (values RESPONSE OK-P). RESPONSE is NIL when it went out
+through RESPONDER, event by event."
+  (let* ((sse (and id-present (%wants-sse env)))
+         (events (and sse (%make-event-stream responder))))
+    (multiple-value-bind (message error-code)
+        (handler-case
+            (let ((mcp-protocol:*mcp-notifier*
+                    (lambda (note-method note-params)
+                      (when events
+                        (%send-event events (rpc-protocol:encode-notification
+                                             note-method note-params))))))
+              (rpc-protocol:encode-response
+               (%dispatch server method params id) :id id))
+          (error (c)
+            (unless (typep c '(or mcp-protocol:mcp-error rpc-protocol:rpc-error))
+              (log-protocol:log-error "method failed" :method method :id id
+                                                      :condition (%condition-text c)))
+            (%condition-response c (if id-present id :omit))))
+      (multiple-value-bind (notified response)
+          (and events (%finish-events events message))
         (values
          (cond
+           (notified response)
            ((not id-present)
-            '(202 () ("")))
-           (sse
-            (list 200
-                  '(:content-type "text/event-stream; charset=utf-8"
-                    :cache-control "no-cache")
-                  (mapcar (lambda (data)
-                            (sse-protocol:encode-sse-event
-                             (sse-protocol:make-sse-event :event "message" :data data)))
-                          (append (reverse notes)
-                                  (list (rpc-protocol:encode-response result :id id))))))
+            (if error-code
+                (%json-answer 400 message)
+                '(202 () (""))))
+           ((and sse (null error-code))
+            (%sse-answer (list message)))
            (t
-            (list 200
-                  '(:content-type "application/json; charset=utf-8")
-                  (list (rpc-protocol:encode-response result :id id)))))
-         t))
-    (rpc-protocol:rpc-error (c)
-      (values (list (if (eql (rpc-protocol:rpc-error-code c)
-                             mcp-protocol:+mcp-error-header-mismatch+)
-                        400
-                        200)
-                    '(:content-type "application/json; charset=utf-8")
-                    (list (rpc-protocol:encode-error-response
-                           (rpc-protocol:rpc-error-code c)
-                           (or (rpc-protocol:rpc-error-message c) "rpc error")
-                           :id id :data (rpc-protocol:rpc-error-data c))))
-              nil))
-    (mcp-protocol:mcp-error (c)
-      (values (list 200
-                    '(:content-type "application/json; charset=utf-8")
-                    (list (rpc-protocol:encode-error-response
-                           (or (mcp-protocol:mcp-error-code c)
-                               rpc-protocol:+internal-error+)
-                           (or (mcp-protocol:mcp-error-message c) "mcp error")
-                           :id id :data (mcp-protocol:mcp-error-data c))))
-              nil))
-    ;; 0.5.0 (#17): anything else is a server fault; its text (paths, values)
-    ;; stays on the server.
-    (error (c)
-      (values (list 200
-                    '(:content-type "application/json; charset=utf-8")
-                    (list (rpc-protocol-json:encode-condition-response c :id id)))
-              nil))))
+            (%json-answer (%error-status error-code (%modern-request-p env method params))
+                          message)))
+         (null error-code))))))
 
-(defun %answer-message (server env msg sid sessions)
-  "The response to request object MSG, in session SID (or a new or one-off one)."
+(defun %answer-message (server env msg sid sessions &optional responder)
+  "The response to request object MSG, in session SID (or a new or one-off one);
+NIL when it went out through RESPONDER (%RUN-METHOD)."
   (let* ((method (gethash "method" msg))
          (raw-params (gethash "params" msg))
          (params (if (hash-table-p raw-params) raw-params (mcp-protocol:json-object)))
          (id-present (nth-value 1 (gethash "id" msg)))
          (id (gethash "id" msg)))
-    (let ((mismatch (%check-mcp-headers env method params id)))
+    (let ((mismatch (or (%check-mcp-headers env method params id id-present)
+                        (and id-present
+                             (string= method "tools/call")
+                             (%modern-request-p env method params)
+                             (%check-param-headers server env params id)))))
       (when mismatch
         (return-from %answer-message mismatch)))
-    (flet ((run () (%run-method server env method params id id-present))
-           (run-alone ()
-             (mcp-protocol:with-mcp-session (server (make-symbol "REQUEST"))
-               (values (%run-method server env method params id id-present)))))
+    (labels ((run () (%run-method server env method params id id-present responder))
+             (run-alone ()
+               (mcp-protocol:with-mcp-session (server (make-symbol "REQUEST"))
+                 (values (run)))))
       (cond
         (sid
          (let ((mcp-protocol:*mcp-session* sid))
@@ -308,6 +481,8 @@ refuses as a request."
                            (list* :mcp-session-id new (second response))
                            (cddr response)))
                    (t
+                    (log-protocol:warn "initialize opened no session"
+                                       :max-sessions (mcp-protocol:mcp-server-max-sessions server))
                     (mcp-protocol:end-mcp-session server new)
                     response))))))
         (t (run-alone))))))
@@ -325,7 +500,7 @@ refuses as a request."
 
 (defun %bearer-token (env)
   "The token of ENV's `Authorization: Bearer <token>` header (scheme in any case), or NIL."
-  (let* ((value (%header env "authorization"))
+  (let* ((value (http-server-protocol:request-header env "authorization"))
          (space (and (stringp value) (position #\Space value))))
     (when (and space (string-equal "Bearer" value :end2 space))
       (let ((token (string-trim " " (subseq value space))))
@@ -362,9 +537,23 @@ refuses as a request."
                          (null found))
                 (setf found (cdr entry))))))))))
 
+(defun %stream-answer-p (env message)
+  "True when the answer to request object MESSAGE can go out event by event. Not
+for INITIALIZE: its session id is a header, known only at the end."
+  (and (getf env :clack.streaming)
+       (%wants-sse env)
+       (nth-value 1 (gethash "id" message))
+       (string/= (gethash "method" message) "initialize")))
+
+(defun %log-refusal (env status reason)
+  (log-protocol:info "request refused" :status status :reason reason
+                                       :remote-addr (getf env :remote-addr)))
+
 (defun make-mcp-app (server &key path allowed-origins allowed-hosts authenticate
+                              (principal-test #'equal)
                               (session-id-function #'%default-session-id)
-                              (session-timeout 3600))
+                              (session-timeout 3600)
+                              stream)
   "Clack app: POST JSON-RPC. Accept: text/event-stream → SSE message event.
    DELETE with Mcp-Session-Id ends that session; other methods are 405.
    Host and Origin are checked (403) by MIDDLEWARE-CORS:WRAP-ORIGIN-GUARD:
@@ -373,17 +562,25 @@ refuses as a request."
    function of the env → principal, or NIL → 401 with WWW-Authenticate: Bearer
    (see BEARER-AUTHENTICATOR); without it every caller is anonymous (NIL). The
    principal is RPC-PROTOCOL:*RPC-PRINCIPAL* in the handlers, and a session
-   serves only the principal that opened it (another gets 404). Header/body mismatch →
+   serves only the principal that opened it (another gets 404). PRINCIPAL-TEST
+   (0.9.0, default EQUAL), a function of the opener's and the caller's principal,
+   says whether they are the same; an AUTHENTICATE that builds a fresh object per
+   request needs one. An error in it refuses the caller (404). Header/body mismatch →
    -32020 / 400. A body RPC-PROTOCOL-JSON:CLASSIFY-REQUEST refuses (not JSON, a
    batch, not a JSON-RPC 2.0 request object, params not an object) → 400 with
    -32700 / -32600; a client's answer to a server request → 202.
-   JSON-RPC notifications (no id) → 202 empty body. Server notifications sent while a
-   request is handled (progress, log) precede the response as SSE message events; with
-   a plain JSON response they are dropped. Request bodies:
-   HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT with :REQUIRE-TYPE \"application/json\"
-   (limit *MAX-REQUEST-BODY-BYTES*); a Content-Type other than application/json → 415,
-   a body error answers its status (413, 400). A handler condition other than an
-   RPC-ERROR or MCP-ERROR answers -32603 (RPC-PROTOCOL-JSON:ENCODE-CONDITION-RESPONSE).
+   JSON-RPC notifications (no id) → 202 empty body, or 400. Server notifications sent
+   while a request is handled (progress, log) precede the response as SSE message
+   events; with a plain JSON response they are dropped. STREAM (0.9.0): send each one
+   at once when the server streams (:CLACK.STREAMING in the env). The app then returns
+   a function that runs the handler when the server calls it, after the app has
+   returned: special variables bound around the app's call are not seen there, so it is
+   NIL by default (BACKEND-MCP-SERVE passes T). Without it they come with the response.
+   Request bodies: HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT with :REQUIRE-TYPE
+   \"application/json\" (limit *MAX-REQUEST-BODY-BYTES*); a Content-Type other than
+   application/json → 415, a body error answers its status (413, 400). A handler
+   condition other than an RPC-ERROR or MCP-ERROR answers -32603
+   (RPC-PROTOCOL-JSON:ENCODE-CONDITION-RESPONSE).
    Sessions: SESSION-ID-FUNCTION (→ a visible-ASCII string, or NIL for none) names the
    session a successful initialize opens; SESSION-TIMEOUT seconds idle (NIL: never)
    end it. MCP-PROTOCOL:*MCP-SESSION* is bound per request."
@@ -391,18 +588,21 @@ refuses as a request."
   (check-type allowed-origins list)
   (check-type session-timeout (or null (real 0)))
   (check-type authenticate (or null function symbol))
-  (let* ((sessions (%make-sessions session-id-function session-timeout))
+  (check-type principal-test (and (or function symbol) (not null)))
+  (let* ((sessions (%make-sessions session-id-function session-timeout principal-test))
          (guarded
            (middleware-cors:wrap-origin-guard
             (lambda (env)
               (block app
                 (let ((principal (and authenticate (funcall authenticate env))))
                   (when (and authenticate (null principal))
+                    (%log-refusal env 401 "no principal")
                     (return-from app +unauthorized-response+))
                   (%sweep-sessions server sessions)
                   (let ((rpc-protocol:*rpc-principal* principal)
-                        (sid (%header env "mcp-session-id")))
+                        (sid (http-server-protocol:request-header env "mcp-session-id")))
                     (when (and sid (not (%touch-session sessions sid principal)))
+                      (%log-refusal env 404 "unknown or expired session")
                       (return-from app
                         '(404 (:content-type "text/plain") ("unknown or expired session"))))
                     (when (eq (getf env :request-method) :delete)
@@ -420,7 +620,13 @@ refuses as a request."
                           (rpc-protocol-json:classify-request body :batch nil :params :object)
                         (case kind
                           ((:request :notification)
-                           (%answer-message server env value sid sessions))
+                           (if (and stream (%stream-answer-p env value))
+                               (lambda (responder)
+                                 (let* ((rpc-protocol:*rpc-principal* principal)
+                                        (response (%answer-message server env value sid sessions responder)))
+                                   (when response
+                                     (funcall responder response))))
+                               (%answer-message server env value sid sessions)))
                           (t
                            (if (%client-answer-p body)
                                '(202 () (""))
@@ -455,6 +661,9 @@ refuses as a request."
                :documentation "(lambda (method params)) → result, for requests in an SSE response.")
    (established :initform nil :accessor transport-established
                 :documentation "True after the first 2xx response.")
+   ;; 0.9.0 (#41)
+   (tool-marks :initform (make-hash-table :test 'equal) :reader %transport-tool-marks
+               :documentation "Tool name → its %MARKED-PARAMS, from tools/list; under LOCK.")
    ;; 0.8.0 (#11)
    (kind :initform :streamable-http :accessor %transport-kind
          :documentation ":STREAMABLE-HTTP, or :SSE once a legacy probe found an endpoint.")
@@ -472,6 +681,10 @@ refuses as a request."
   '("content-type" "accept" "mcp-protocol-version" "mcp-method" "mcp-name" "mcp-session-id")
   "Headers the transport sets itself; :HEADERS cannot override them.")
 
+(defun %mcp-header-p (name)
+  (or (member name +mcp-header-names+ :test #'string-equal)
+      (uiop:string-prefix-p "mcp-param-" (string-downcase name))))
+
 (defun %normalize-headers (headers)
   "HEADERS (alist or hash table of strings) → an alist, MCP headers removed, in order."
   (let ((pairs (cond ((null headers) '())
@@ -484,7 +697,7 @@ refuses as a request."
           do (check-type pair cons)
              (check-type (car pair) string)
              (check-type (cdr pair) string)
-          unless (member (car pair) +mcp-header-names+ :test #'string-equal)
+          unless (%mcp-header-p (car pair))
             collect (cons (car pair) (cdr pair)))))
 
 (defun make-streamable-http-rpc-transport
@@ -501,18 +714,6 @@ the server sends in an SSE response."
                  :on-notification on-notification
                  :on-request on-request))
 
-(defun %body-string (response)
-  "RESPONSE's body as text. A streamed body is read to its end and closed."
-  (let ((b (http-protocol:response-body response)))
-    (cond
-      ((stringp b) b)
-      ((streamp b)
-       (unwind-protect (%octets-to-string (http-protocol:slurp-octets b))
-         (close b)))
-      ((vectorp b)
-       (%octets-to-string b))
-      (t ""))))
-
 (defun %close-body (body)
   "Close BODY when it is a stream (a :WANT-STREAM body); later data is not read."
   (when (streamp body)
@@ -522,7 +723,7 @@ the server sends in an SSE response."
   "BODY (a stream, a string or octets) as an input stream."
   (cond ((streamp body) body)
         ((stringp body) (make-string-input-stream body))
-        ((vectorp body) (make-string-input-stream (%octets-to-string body)))
+        ((vectorp body) (make-string-input-stream (encoding-protocol:decode body :encoding :utf-8)))
         (t (make-string-input-stream ""))))
 
 (defun %sse-content-type-p (content-type)
@@ -562,23 +763,34 @@ goes through %HANDLE-SSE-BODY."
                        (rpc-protocol:encode-error-response
                         rpc-protocol:+method-not-found+
                         (format nil "method not found: ~a" method) :id id))
-                 (rpc-protocol:rpc-error (c)
-                   (rpc-protocol:encode-error-response
-                    (or (rpc-protocol:rpc-error-code c) rpc-protocol:+internal-error+)
-                    (or (rpc-protocol:rpc-error-message c) "rpc error")
-                    :id id :data (rpc-protocol:rpc-error-data c)))
                  (error (c)
-                   (rpc-protocol:encode-error-response
-                    rpc-protocol:+internal-error+ (princ-to-string c) :id id)))))
+                   ;; 0.9.0 (#36): an RPC-ERROR as it is, else "internal error"; the text
+                   ;; of a host's error stays here.
+                   (unless (typep c 'rpc-protocol:rpc-error)
+                     (log-protocol:log-error "handler of a server request failed"
+                                             :method method :id id
+                                             :condition (%condition-text c)))
+                   (rpc-protocol-json:encode-condition-response c :id id)))))
     ;; The reply's own HTTP answer (202) carries nothing for us; a failure to
     ;; deliver it must not cost the call it arrived in.
-    (ignore-errors (%body-string (%post-wire transport method wire)))))
+    (flet ((undelivered (reason)
+             (log-protocol:warn "answer to a server request not delivered"
+                                :method method :id id :reason reason)))
+      (handler-case
+          (let ((res (%post-wire transport method wire)))
+            (http-protocol:response-data res :octets) ; read and closed
+            (unless (<= 200 (http-protocol:response-status res) 299)
+              (undelivered (format nil "HTTP ~a" (http-protocol:response-status res)))))
+        (error (c) (undelivered (%condition-text c)))))))
 
 (defun %event-message (event)
   "The JSON-RPC message in EVENT's data, or NIL (no data, not JSON: dropped)."
   (let ((data (sse-protocol:sse-event-data event)))
-    (and data (plusp (length data))
-         (ignore-errors (rpc-protocol:decode-message data)))))
+    (when (and data (plusp (length data)))
+      (handler-case (rpc-protocol:decode-message data)
+        (error ()
+          (log-protocol:warn "event dropped, its data is not JSON" :length (length data))
+          nil)))))
 
 (defun %route-message (transport msg)
   "Route the server's message MSG: a notification to ON-NOTIFICATION, a request
@@ -594,7 +806,10 @@ to ON-REQUEST with its answer POSTed at once. → MSG when it is a response, els
          (let ((fn (transport-on-notification transport)))
            ;; The one place a notification handler's error is dropped.
            (when fn
-             (ignore-errors (funcall fn method (gethash "params" msg)))))
+             (handler-case (funcall fn method (gethash "params" msg))
+               (error (c)
+                 (log-protocol:warn "notification handler failed"
+                                    :method method :condition (%condition-text c))))))
          nil)))))
 
 (defun %response-for-p (msg id)
@@ -633,36 +848,88 @@ last other response, or NIL. The caller closes BODY."
                  (setf last-response msg))))
     last-response))
 
-(defun %param-string (params key)
-  (when (hash-table-p params)
-    (let ((v (gethash key params)))
-      (and (stringp v) v))))
+;;; 0.9.0 (#41): tool parameters marked with x-mcp-header. The marks come with
+;;; tools/list; a tools/call mirrors the marked arguments into Mcp-Param-* headers.
+;;; For 2026-07-28 requests only, older versions do not know the mark.
 
-(defun %mcp-name-for (method params default)
-  "Modern HTTP: Mcp-Name is the tool/prompt name or resource URI, not the client name."
-  (or (and (member method '("tools/call" "prompts/get") :test #'string=)
-           (%param-string params "name"))
-      (and (string= method "resources/read")
-           (%param-string params "uri"))
-      default))
+(defun %modern-params-p (params)
+  (mcp-protocol:modern-protocol-version-p (%body-version params)))
+
+(defun %tool-marks (transport name)
+  (concurrency-protocol:with-lock ((%transport-lock transport))
+    (gethash name (%transport-tool-marks transport))))
+
+(defun %take-tool-marks (transport result)
+  "Remember the marks of the tools in RESULT, a tools/list result, and take the
+tools with an invalid mark out of it."
+  (let ((tools (mcp-protocol:param result "tools")))
+    (when (typep tools '(and sequence (not string)))
+      (flet ((acceptable-p (tool)
+               (let ((name (mcp-protocol:param tool "name")))
+                 (multiple-value-bind (marks problem)
+                     (%marked-params (mcp-protocol:param tool "inputSchema"))
+                   (when problem
+                     (log-protocol:warn "tool left out of tools/list"
+                                        :tool name :reason problem))
+                   (concurrency-protocol:with-lock ((%transport-lock transport))
+                     (if marks
+                         (setf (gethash name (%transport-tool-marks transport)) marks)
+                         (remhash name (%transport-tool-marks transport))))
+                   (null problem)))))
+        (setf (gethash "tools" result) (remove-if-not #'acceptable-p tools))))
+    result))
+
+(defun %tool-param-headers (transport method params)
+  "The Mcp-Param-* headers of a modern tools/call."
+  (when (and (string= method "tools/call") (%modern-params-p params))
+    (%param-headers (%tool-marks transport (%param-string params "name"))
+                    (mcp-protocol:param params "arguments"))))
+
+(defun %wire-version (transport method params)
+  "The MCP-Protocol-Version of a request, or NIL to send none: the version its body
+names (0.9.0, #34), else the negotiated one. A body that names none is not a
+2026-07-28 request, whatever TRANSPORT was made for."
+  (or (%body-version params)
+      (if (string= method "initialize")
+          (%param-string params "protocolVersion")
+          (let ((version (transport-protocol-version transport)))
+            (unless (mcp-protocol:modern-protocol-version-p version)
+              version)))))
 
 (defun %mcp-headers (transport method &optional params)
   (let ((headers `(("content-type" . "application/json")
                    ("accept" . "application/json, text/event-stream")
-                   ("MCP-Protocol-Version" . ,(transport-protocol-version transport))
                    ("Mcp-Method" . ,method)
-                   ("Mcp-Name" . ,(%mcp-name-for method params
-                                                 (transport-mcp-name transport))))))
-    (when (transport-session-id transport)
-      (push (cons "Mcp-Session-Id" (transport-session-id transport)) headers))
+                   ("Mcp-Name" . ,(%encode-header-value
+                                   (or (%body-name method params)
+                                       (transport-mcp-name transport))))))
+        (version (%wire-version transport method params))
+        (sid (transport-session-id transport)))
+    (when version
+      (push (cons "MCP-Protocol-Version" version) headers))
+    ;; 0.9.0 (#37): INITIALIZE opens a session, so it never names one.
+    (when (and sid (string/= method "initialize"))
+      (push (cons "Mcp-Session-Id" sid) headers))
     ;; 0.4.0: the caller's headers after the MCP ones (none of them an MCP header).
-    (append headers (transport-headers transport))))
+    (append headers
+            (%tool-param-headers transport method params)
+            (transport-headers transport))))
 
-(defun %maybe-store-session (transport response)
-  (let ((sid (http-protocol:response-header response "mcp-session-id")))
-    (when (and sid (stringp sid) (plusp (length sid)))
-      (setf (transport-session-id transport) sid)))
-  transport)
+(defun %store-session (transport method response)
+  "Take the session id of RESPONSE, a 2xx answer to METHOD. INITIALIZE replaces the
+old id, also with none (a stateless server)."
+  (let* ((sid (http-protocol:response-header response "mcp-session-id"))
+         (sid-p (and (stringp sid) (plusp (length sid)))))
+    (when (or sid-p (string= method "initialize"))
+      (concurrency-protocol:with-lock ((%transport-lock transport))
+        (setf (transport-session-id transport) (and sid-p sid))))))
+
+(defun %forget-session (transport sid)
+  "0.9.0 (#37): the server no longer knows session SID, so TRANSPORT stops sending
+it, unless another call has opened a new one meanwhile."
+  (concurrency-protocol:with-lock ((%transport-lock transport))
+    (when (and sid (equal sid (transport-session-id transport)))
+      (setf (transport-session-id transport) nil))))
 
 (defun %maybe-store-protocol-version (transport method result)
   (when (and (hash-table-p result)
@@ -705,30 +972,45 @@ backend streams (:WANT-STREAM T), and the caller closes it."
     result))
 
 (defun %post (transport method params &key timeout id notify)
-  (if (eq :sse (%transport-kind transport))
-      (%legacy-send transport method params :timeout timeout :id id :notify notify)
-      (%streamable-send transport method params :timeout timeout :id id :notify notify)))
+  (telemetry-protocol:with-span ((%span-name method params)
+                                 :kind :client
+                                 :attributes (%span-attributes method params id))
+    (let ((result (if (eq :sse (%transport-kind transport))
+                      (%legacy-send transport method params :timeout timeout :id id :notify notify)
+                      (%streamable-send transport method params :timeout timeout :id id :notify notify))))
+      (if (and (string= method "tools/list") (%modern-params-p params))
+          (%take-tool-marks transport result)
+          result))))
 
-(defun %http-error (status text content-type)
-  "Signal the error of a non-2xx answer: the JSON-RPC error of its body when it
-is one, else RPC-ERROR \"HTTP <status> <body>\"."
+(defun %error-message (text content-type)
+  "The JSON-RPC error message in TEXT, a non-2xx answer's body, or NIL. Only a
+server that speaks this transport sends one: no reason to probe for HTTP+SSE."
   (let ((msg (ignore-errors (%decode-body text content-type))))
-    (if (and msg (hash-table-p msg) (gethash "error" msg))
-        (rpc-protocol-json:response-result msg)
-        (error 'rpc-protocol:rpc-error
-               :message (format nil "HTTP ~a~@[ ~a~]" status
-                                (and (plusp (length text)) text))
-               :code rpc-protocol:+internal-error+))))
+    (and (hash-table-p msg)
+         (hash-table-p (gethash "error" msg))
+         msg)))
+
+(defun %http-error (status text message)
+  "Signal the error of a non-2xx answer: MESSAGE, the JSON-RPC error of its body,
+when it has one, else RPC-ERROR \"HTTP <status> <body>\"."
+  (if message
+      (rpc-protocol-json:response-result message)
+      (error 'rpc-protocol:rpc-error
+             :message (format nil "HTTP ~a~@[ ~a~]" status
+                              (and (plusp (length text)) text))
+             :code rpc-protocol:+internal-error+)))
 
 (defun %streamable-send (transport method params &key timeout id notify)
   (let* ((wire (if notify
                    (rpc-protocol:encode-notification method params)
                    (rpc-protocol:encode-request method params :id id)))
+         (sid (transport-session-id transport))
          (res (%post-wire transport method wire :params params :timeout timeout))
          (status (http-protocol:response-status res))
          (ctype (http-protocol:response-header res "content-type"))
          (body (http-protocol:response-body res)))
-    (%maybe-store-session transport res)
+    (when (<= 200 status 299)
+      (%store-session transport method res))
     ;; 0.8.0: a streamed SSE answer is routed as it arrives.
     (when (and (<= 200 status 299) (streamp body))
       (cond
@@ -741,28 +1023,35 @@ is one, else RPC-ERROR \"HTTP <status> <body>\"."
                       (%close-body body))))
            (setf (transport-established transport) t)
            (return-from %streamable-send (%call-result transport method msg))))))
-    (let ((text (%body-string res)))
-      (unless (transport-established transport)
+    (let* ((text (http-protocol:response-data res :text))
+           (success (<= 200 status 299))
+           (rpc-error (and (not success) (%error-message text ctype))))
+      ;; 0.9.0 (#37): a 404 is the session's end, unless it is about the method.
+      (when (and (eql status 404)
+                 (not (and rpc-error
+                           (eql rpc-protocol:+method-not-found+
+                                (gethash "code" (gethash "error" rpc-error))))))
+        (%forget-session transport sid))
+      (unless (or (transport-established transport) rpc-error)
         ;; 0.8.0: 405 / 404 before the first success → probe for HTTP+SSE.
         (when (member status '(404 405))
           (when (%probe-legacy transport timeout)
             (return-from %streamable-send
-              (%post transport method params :timeout timeout :id id :notify notify)))
+              (%legacy-send transport method params :timeout timeout :id id :notify notify)))
           (when (eql status 405)
             (%unsupported transport status)))
-        (when (and (<= 200 status 299) (%sse-content-type-p ctype)
+        (when (and success (%sse-content-type-p ctype)
                    (%legacy-endpoint-event-p (ignore-errors (%sse-events text))))
           (%unsupported transport status)))
-      (cond
-        ((<= 200 status 299)
-         (setf (transport-established transport) t)
-         (if notify
-             t
-             (%call-result transport method
-                           (if (%sse-content-type-p ctype)
-                               (%handle-sse-body transport text id)
-                               text))))
-        (t (%http-error status text ctype))))))
+      (unless success
+        (%http-error status text rpc-error))
+      (setf (transport-established transport) t)
+      (if notify
+          t
+          (%call-result transport method
+                        (if (%sse-content-type-p ctype)
+                            (%handle-sse-body transport text id)
+                            text))))))
 
 ;;; 0.8.0 (#11): the GET stream and legacy HTTP+SSE. A SERVER-STREAM is a GET
 ;;; event stream read by its own thread (concurrency-protocol); its events are
@@ -861,11 +1150,14 @@ Another error ends it too and is kept for CLOSE-SERVER-STREAM (0.8.1)."
              (handler-bind ((sse-protocol:sse-parse-limit-error #'sse-protocol:skip-event))
                (loop for event = (sse-protocol:read-sse-event reader)
                      while event
-                     do (%stream-event stream event)))
+                     do (%stream-event stream event))
+               (log-protocol:info "server stream ended"))
            ;; The connection broke, or the body was closed under the read:
            ;; that is the stream's end.
-           ((or http-protocol:http-error stream-error) () nil)
+           ((or http-protocol:http-error stream-error) (c)
+             (log-protocol:info "server stream ended" :condition (%condition-text c)))
            (error (c)
+             (log-protocol:warn "server stream reader failed" :condition (%condition-text c))
              (concurrency-protocol:with-lock ((%transport-lock (%stream-transport stream)))
                (setf (slot-value stream 'failure) c))))
       (%stream-ended stream))))
@@ -880,7 +1172,8 @@ Another error ends it too and is kept for CLOSE-SERVER-STREAM (0.8.1)."
   "GET TRANSPORT's URL for its event stream. → (values SERVER-STREAM status);
 the stream is NIL (and the body closed) unless the answer is a 2xx event stream."
   (%ensure-http-backend)
-  (let* ((res (http:get (%ensure-url transport)
+  (let* ((sid (transport-session-id transport))
+         (res (http:get (%ensure-url transport)
                         :headers (%stream-headers transport)
                         :want-stream t
                         ;; a long-lived stream: a connect limit, no total.
@@ -899,6 +1192,8 @@ the stream is NIL (and the body closed) unless the answer is a 2xx event stream.
            (unless started (%close-body input)))
          (values stream status)))
       (t
+       (when (eql status 404)
+         (%forget-session transport sid))
        (%close-body body)
        (values nil status)))))
 
@@ -1028,9 +1323,10 @@ event is `endpoint` and the transport now speaks :SSE, else NIL (the stream clos
 non-2xx answer → its JSON-RPC error when the body is one (0.8.1), else RPC-ERROR."
   (let* ((res (%post-wire transport method wire :params params :timeout timeout))
          (status (http-protocol:response-status res))
-         (text (%body-string res)))
+         (text (http-protocol:response-data res :text)))
     (unless (<= 200 status 299)
-      (%http-error status text (http-protocol:response-header res "content-type")))
+      (%http-error status text
+                   (%error-message text (http-protocol:response-header res "content-type"))))
     t))
 
 (defun %legacy-send (transport method params &key timeout id notify)
@@ -1063,19 +1359,76 @@ response comes on the stream. TIMEOUT bounds the POST and the wait."
   (concurrency-protocol:with-lock ((%transport-lock transport))
     (incf (transport-next-id transport))))
 
+(defparameter +max-tool-pages+ 100
+  "Pages of tools/list read to find one tool's marks.")
+
+(defun %refresh-tool-marks (transport params timeout)
+  "Read tools/list until it names the tool PARAMS call. → true when its marks are not
+the ones the refused call was sent with."
+  (let* ((name (%param-string params "name"))
+         (before (%tool-marks transport name))
+         (cursor :omit))
+    (loop repeat +max-tool-pages+
+          do (let ((page (%post transport "tools/list"
+                                (mcp-protocol:json-object
+                                 "_meta" (mcp-protocol:param params "_meta")
+                                 "cursor" cursor)
+                                :timeout timeout :id (%next-id transport))))
+               (setf cursor (%param-string page "nextCursor"))
+               (when (or (null cursor)
+                         (find name (mcp-protocol:param page "tools")
+                               :key (lambda (tool) (mcp-protocol:param tool "name"))
+                               :test #'equal))
+                 (return))))
+    (not (equal before (%tool-marks transport name)))))
+
+(defun %call-tool (transport params timeout id)
+  "A modern tools/call. Refused for its headers, it reads the tool's definition again
+and is sent once more when the marks have changed (or were never read)."
+  (flet ((call () (%post transport "tools/call" params :timeout timeout :id id)))
+    (handler-case (call)
+      (rpc-protocol:rpc-error (c)
+        (if (and (eql mcp-protocol:+mcp-error-header-mismatch+
+                      (rpc-protocol:rpc-error-code c))
+                 (%refresh-tool-marks transport params timeout))
+            (call)
+            (error c))))))
+
 (defmethod rpc-protocol:backend-rpc-call
     ((transport streamable-http-rpc-transport) method params &key timeout id)
-  (%post transport method params
-         :timeout timeout
-         :id (or id (%next-id transport))))
+  (let ((id (or id (%next-id transport))))
+    (if (and (string= method "tools/call") (%modern-params-p params))
+        (%call-tool transport params timeout id)
+        (%post transport method params :timeout timeout :id id))))
 
 (defmethod rpc-protocol:backend-rpc-notify
     ((transport streamable-http-rpc-transport) method params)
   (%post transport method params :notify t)
   t)
 
+(defparameter +end-session-timeout+ 10
+  "Seconds RPC-CLOSE waits for the DELETE of its session.")
+
+(defun %end-session (transport)
+  "DELETE TRANSPORT's session on the server, when there is one (0.9.0, #37). Best
+effort: a server may refuse (405) or be gone, and the session then times out."
+  (let ((sid (transport-session-id transport)))
+    (when sid
+      (handler-case
+          (progn
+            (%ensure-http-backend)
+            (http:delete (%ensure-url transport)
+                         :headers (%stream-headers transport)
+                         :timeout +end-session-timeout+))
+        (error (c)
+          (log-protocol:info "session not ended on the server"
+                             :condition (%condition-text c))))
+      (%forget-session transport sid))))
+
 (defmethod rpc-protocol:backend-rpc-close ((transport streamable-http-rpc-transport) &key)
-  "Close the legacy GET stream and its reader, when there is one."
+  "End the session on the server (a DELETE, 0.9.0) and close the legacy GET stream
+and its reader, when there is one. A no-op the second time."
+  (%end-session transport)
   (let ((stream (%transport-stream transport)))
     (when stream
       (close-server-stream stream)))
@@ -1131,7 +1484,7 @@ response comes on the stream. TIMEOUT bounds the POST and the wait."
 (defmethod mcp-protocol:backend-mcp-serve
     ((backend streamable-http-mcp-backend) server
      &key (host "127.0.0.1") (port 8080) (path "/")
-       allowed-origins allowed-hosts authenticate
+       allowed-origins allowed-hosts authenticate (principal-test #'equal)
        (session-id-function #'%default-session-id) (session-timeout 3600))
   "Serve SERVER over HTTP (MAKE-MCP-APP; its keys pass through, :AUTHENTICATE too).
    On HTTP-SERVER-PROTOCOL:*HTTP-SERVER-BACKEND*, or http-server-backend-async
@@ -1140,8 +1493,10 @@ response comes on the stream. TIMEOUT bounds the POST and the wait."
                                                    :allowed-origins allowed-origins
                                                    :allowed-hosts allowed-hosts
                                                    :authenticate authenticate
+                                                   :principal-test principal-test
                                                    :session-id-function session-id-function
-                                                   :session-timeout session-timeout)
+                                                   :session-timeout session-timeout
+                                                   :stream t)
                               :host host :port port
                               :backend (or http-server-protocol:*http-server-backend*
                                            (http-server-backend-async:make-async-backend))))

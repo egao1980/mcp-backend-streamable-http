@@ -120,6 +120,58 @@
     (ok (eql 204 (first (funcall app (%auth-env "Bearer tok-alice" :method :delete
                                                                    :session sid)))))))
 
+;;; 0.9.0 (#32): :PRINCIPAL-TEST compares the caller with the session's opener.
+
+(defstruct %claims subject)
+
+(defun %claims-app (&rest keys)
+  "An app whose :AUTHENTICATE builds a fresh %CLAIMS per request."
+  (apply #'mcp-backend-streamable-http:make-mcp-app (%whoami-server)
+         :authenticate (lambda (env)
+                         (let ((user (gethash "authorization" (getf env :headers))))
+                           (and user (make-%claims :subject user))))
+         :session-id-function (%counter-ids)
+         keys))
+
+(defun %claims-statuses (app)
+  "Statuses of: ann opens; ann, then bob, call and DELETE in ann's session."
+  (flet ((status (&rest keys) (first (funcall app (apply #'%auth-env keys)))))
+    (list (status "ann" :body (%initialize-body 1))
+          (status "ann" :session "s-1" :body (%whoami-body))
+          (status "bob" :session "s-1" :body (%whoami-body))
+          (status "bob" :session "s-1" :method :delete)
+          (status "ann" :session "s-1" :method :delete))))
+
+(deftest principal-test-matches-fresh-principals
+  (ok (equal '(200 200 404 404 204)
+             (%claims-statuses
+              (%claims-app :principal-test (lambda (opener caller)
+                                             (equal (%claims-subject opener)
+                                                    (%claims-subject caller)))))))
+  (ok (equal '(200 404 404 404 404) (%claims-statuses (%claims-app)))
+      "the default is EQUAL: fresh objects never match"))
+
+(deftest principal-test-that-signals-refuses
+  (ok (equal '(200 404 404 404 404)
+             (%claims-statuses
+              (%claims-app :principal-test (lambda (opener caller)
+                                             (declare (ignore opener caller))
+                                             (error "cannot compare")))))))
+
+(deftest principal-test-never-sees-an-anonymous-caller
+  (let ((app (mcp-backend-streamable-http:make-mcp-app
+              (%whoami-server)
+              :session-id-function (%counter-ids)
+              :principal-test (lambda (opener caller)
+                                (declare (ignore opener caller))
+                                (error "called without a principal")))))
+    (ok (eql 200 (first (funcall app (%auth-env nil :body (%initialize-body 1))))))
+    (ok (eql 200 (first (funcall app (%auth-env nil :session "s-1" :body (%whoami-body))))))))
+
+(deftest principal-test-is-checked
+  (ok (signals (%claims-app :principal-test nil) 'type-error))
+  (ok (signals (%claims-app :principal-test "equal") 'type-error)))
+
 (deftest bearer-authenticator-takes-a-hash-table
   (let ((table (make-hash-table :test 'equal)))
     (setf (gethash "t1" table) "p1")

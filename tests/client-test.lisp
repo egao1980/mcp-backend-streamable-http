@@ -150,6 +150,37 @@
                 :url "http://mcp.test/" :headers "Authorization: x")
                'type-error)))
 
+;;; 0.9.0 (#34): Mcp-Name in the Base64 sentinel
+
+(deftest-parametrize mcp-name-header-values
+    ((name value)
+     ;; the spec's table
+     ("us-west1" "us-west1")
+     ("Hello, 世界" "=?base64?SGVsbG8sIOS4lueVjA==?=")
+     (" padded " "=?base64?IHBhZGRlZCA=?=")
+     ((format nil "line1~%line2") "=?base64?bGluZTEKbGluZTI=?=")
+     ("=?base64?literal?=" "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="))
+  (with-loopback (backend (%scripted-app
+                           (lambda (method id)
+                             (declare (ignore method))
+                             (list (rpc-protocol:encode-response (%obj "content" #()) :id id)))))
+    (mcp-protocol:call-tool (%connect :era :modern) name nil)
+    (ok (equal value (%request-header (first (loopback-requests backend)) "Mcp-Name")))))
+
+(deftest a-non-ascii-tool-is-callable
+  (let ((app (mcp-backend-streamable-http:make-mcp-app
+              (%named-tool-server) :path "/mcp" :allowed-hosts '("mcp.test"))))
+    (with-loopback (backend app)
+      (declare (ignorable backend))
+      (ok (equal "ran" (%tool-text (mcp-protocol:call-tool (%connect :era :modern)
+                                                           "wörk" nil)))))))
+
+(deftest initialize-names-its-own-version
+  (with-loopback (backend (%busy-app))
+    (mcp-protocol:mcp-initialize (%connect :era :legacy))
+    (ok (equal "2025-11-25" (%request-header (first (last (loopback-requests backend)))
+                                             "MCP-Protocol-Version")))))
+
 ;;; server notifications
 
 (deftest sse-notifications-reach-the-client-in-order
@@ -225,6 +256,59 @@ answer) gets 202."
                  (gethash "code" (gethash "error" (third answers))))
             "sampling without a handler → -32601")))))
 
+(deftest a-failed-handlers-text-is-not-sent-to-the-server
+  ;; 0.9.0 (#36)
+  (flet ((answer (condition)
+           (with-loopback (backend
+                           (%scripted-app
+                            (lambda (method id)
+                              (declare (ignore method))
+                              (list (rpc-protocol:encode-request "sampling/createMessage" (%obj) :id 9)
+                                    (rpc-protocol:encode-response (%obj "tools" #()) :id id)))))
+             (let ((client (%connect :era :legacy)))
+               (setf (mcp-backend-streamable-http:transport-on-request
+                      (mcp-protocol:mcp-client-transport client))
+                     (lambda (method params) (declare (ignore method params)) (error condition)))
+               (mcp-protocol:list-tools client)
+               (getf (first (loopback-requests backend)) :body)))))
+    (let ((body (answer (make-condition 'simple-error
+                                        :format-control "cannot open /Users/me/.secrets/key"))))
+      (ok (not (search "secrets" body)) body)
+      (ok (eql rpc-protocol:+internal-error+
+               (gethash "code" (gethash "error" (rpc-protocol:decode-message body))))))
+    (let ((e (gethash "error" (rpc-protocol:decode-message
+                               (answer (make-condition 'rpc-protocol:rpc-error
+                                                       :code -1 :message "user rejected"))))))
+      (ok (equal '(-1 "user rejected") (list (gethash "code" e) (gethash "message" e)))
+          "an RPC-ERROR goes as it is"))))
+
+(deftest what-the-client-drops-is-logged
+  ;; 0.9.0 (#39): a failing notification handler, an event that is not JSON, a
+  ;; failing request handler, an answer the server refuses
+  (with-log-text (text)
+    (with-loopback (backend
+                    (let ((app (%scripted-app
+                                (lambda (method id)
+                                  (declare (ignore method))
+                                  (list (rpc-protocol:encode-notification "notifications/x" (%obj))
+                                        "not json"
+                                        (rpc-protocol:encode-request "sampling/createMessage" (%obj) :id 9)
+                                        (rpc-protocol:encode-response (%obj "tools" #()) :id id))))))
+                      (lambda (env)
+                        (if (search "\"method\"" (getf env :raw-body))
+                            (funcall app env)
+                            '(500 () ("no"))))))
+      (declare (ignorable backend))
+      (let* ((client (%connect :era :legacy))
+             (transport (mcp-protocol:mcp-client-transport client)))
+        (setf (mcp-backend-streamable-http:transport-on-notification transport)
+              (lambda (method params) (declare (ignore method params)) (error "hook broke"))
+              (mcp-backend-streamable-http:transport-on-request transport)
+              (lambda (method params) (declare (ignore method params)) (error "sampler broke")))
+        (ok (null (mcp-protocol:list-tools client)) "the call itself is fine")))
+    (dolist (needle '("hook broke" "not JSON" "sampler broke" "HTTP 500"))
+      (ok (eql 1 (%count-of needle (text))) needle))))
+
 (deftest the-app-accepts-a-client-answer
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%busy-server)))
          (res (funcall app (list :request-method :post :path-info "/"
@@ -271,6 +355,22 @@ data: /messages?session=1
         (ok nil "a 404 is not the legacy transport"))
       (mcp-protocol:mcp-error (c)
         (ok (search "404" (princ-to-string c)))))))
+
+(deftest-parametrize a-json-rpc-error-body-is-not-probed
+    ((status) (404) (405))
+  ;; 0.9.0 (#35): only a server of this transport answers with a JSON-RPC error.
+  (with-loopback (backend (lambda (env)
+                            (let ((msg (rpc-protocol:decode-message (getf env :raw-body))))
+                              (list status '(:content-type "application/json")
+                                    (list (rpc-protocol:encode-error-response
+                                           rpc-protocol:+method-not-found+ "no such method"
+                                           :id (gethash "id" msg)))))))
+    (handler-case (progn (mcp-protocol:list-tools (%connect :era :modern))
+                    (ok nil "must fail"))
+      (mcp-protocol:mcp-error (c)
+        (ok (eql rpc-protocol:+method-not-found+ (mcp-protocol:mcp-error-code c)))))
+    (ok (equal '(:post) (mapcar (lambda (r) (getf r :method)) (loopback-requests backend)))
+        "no GET probe")))
 
 (deftest a-405-after-the-session-started-is-an-rpc-error
   (let ((established nil))

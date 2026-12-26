@@ -514,3 +514,155 @@ fails (the client closed the body), then signals CLOSED."
     (mapc #'concurrency-protocol:join-thread threads)
     (ok (= 16000 (length (remove-duplicates ids))) "no id handed out twice")
     (ok (= 16000 (reduce #'max ids)))))
+
+;;; 0.9.0 (#37): the client's session over real sockets.
+
+(defun %recording-session-app (seen &optional (server (%busy-server)))
+  "MAKE-MCP-APP with ids s-1, s-2, …; (funcall SEEN method session-id) per request."
+  (let ((app (%session-app server)))
+    (lambda (env)
+      (funcall seen (getf env :request-method)
+               (gethash "mcp-session-id" (getf env :headers)))
+      (funcall app env))))
+
+(deftest a-dead-session-is-replaced-by-initialize
+  (let ((app (%session-app (%busy-server))))
+    (with-http-app (url app)
+      (let* ((client (%legacy-connect url :era :legacy))
+             (transport (mcp-protocol:mcp-client-transport client)))
+        (mcp-protocol:mcp-initialize client)
+        (ok (equal "s-1" (mcp-backend-streamable-http:transport-session-id transport)))
+        (http:delete url :headers '(("Mcp-Session-Id" . "s-1")))
+        (ok (handler-case (progn (mcp-protocol:list-tools client) nil)
+              (mcp-protocol:mcp-error (c) (search "404" (princ-to-string c))))
+            "the call in the dead session still signals")
+        (ok (null (mcp-backend-streamable-http:transport-session-id transport))
+            "and the id is forgotten")
+        (mcp-protocol:mcp-initialize client)
+        (ok (equal "s-2" (mcp-backend-streamable-http:transport-session-id transport)))
+        (ok (= 1 (length (mcp-protocol:list-tools client))))))))
+
+(deftest initialize-never-names-a-session
+  (let ((seen '()))
+    (with-http-app (url (%recording-session-app (lambda (m sid) (push (list m sid) seen))))
+      (let ((client (%legacy-connect url :era :legacy)))
+        (mcp-protocol:mcp-initialize client)
+        (setf seen '())
+        (mcp-protocol:mcp-initialize client)
+        (ok (equal '(:post nil) (first (last seen))))
+        (ok (equal "s-2" (mcp-backend-streamable-http:transport-session-id
+                          (mcp-protocol:mcp-client-transport client))))))))
+
+(deftest rpc-close-ends-the-session-on-the-server
+  (let ((seen '()))
+    (with-http-app (url (%recording-session-app (lambda (m sid) (push (list m sid) seen))))
+      (let* ((client (%legacy-connect url :era :legacy))
+             (transport (mcp-protocol:mcp-client-transport client)))
+        (mcp-protocol:mcp-initialize client)
+        (rpc-protocol:rpc-close transport)
+        (rpc-protocol:rpc-close transport)
+        (ok (equal '((:delete "s-1")) (remove :delete seen :key #'first :test-not #'eq))
+            "one DELETE")
+        (ok (eql 404 (http-protocol:response-status
+                      (http:post url :content (%discover-body)
+                                     :headers '(("Content-Type" . "application/json")
+                                                ("Mcp-Session-Id" . "s-1")))))
+            "the old id is gone")))))
+
+(deftest rpc-close-ignores-a-refused-delete
+  (with-loopback (backend (let ((app (%session-app (%busy-server) :allowed-hosts '("mcp.test"))))
+                            (lambda (env)
+                              (if (eq :delete (getf env :request-method))
+                                  '(405 () ("no"))
+                                  (funcall app env)))))
+    (let* ((client (%connect :era :legacy))
+           (transport (mcp-protocol:mcp-client-transport client)))
+      (mcp-protocol:mcp-initialize client)
+      (ok (eq transport (rpc-protocol:rpc-close transport)))
+      (ok (eq :delete (getf (first (loopback-requests backend)) :method))))))
+
+;;; 0.9.0 (#38): the server sends notifications while the request runs.
+
+(defun %waiting-server (go-on)
+  "A server whose \"work\" tool sends progress, then says whether GO-ON was
+signalled while it still ran, and as whom."
+  (let ((server (%plain-server)))
+    (mcp-protocol:register-tool
+     server (mcp-protocol:make-mcp-tool
+             "work" :handler (lambda (args)
+                               (declare (ignore args))
+                               (mcp-protocol:send-progress server 1 :progress-token "p1")
+                               (format nil "~:[late~;in time~] ~a ~a" (%wait go-on 10)
+                                       rpc-protocol:*rpc-principal*
+                                       mcp-protocol:*mcp-session*))))
+    server))
+
+(defun %streaming-server-app (server &rest keys)
+  (apply #'%session-app server :stream t
+                               :authenticate (constantly "ann") keys))
+
+(deftest server-notifications-are-sent-while-the-tool-runs
+  (let ((go-on (concurrency-protocol:make-semaphore)))
+    (with-http-app (url (%streaming-server-app (%waiting-server go-on)))
+      (let ((client (%legacy-connect url :era :legacy
+                                         :progress-handler
+                                     (lambda (&rest args)
+                                       (declare (ignore args))
+                                       (concurrency-protocol:signal-semaphore go-on)))))
+        (mcp-protocol:mcp-initialize client)
+        (ok (equal "in time ann s-1" (%tool-text (mcp-protocol:call-tool client "work" nil)))
+            "the progress came first; the handler has its principal and session")
+        (rpc-protocol:rpc-close (mcp-protocol:mcp-client-transport client))))))
+
+(defun %raw-post (url body accept)
+  (let ((headers (make-hash-table :test 'equal)))
+    (%set-metadata-headers headers body)
+    (http:post url :content body
+                   :headers (list* '("Content-Type" . "application/json") (cons "Accept" accept)
+                                   (loop for k being the hash-keys of headers using (hash-value v)
+                                         collect (cons k v))))))
+
+(deftest streamed-answers-have-the-sse-headers
+  (let ((go-on (concurrency-protocol:make-semaphore :count 1)))
+    (with-http-app (url (%streaming-server-app (%waiting-server go-on)))
+      (let ((res (%raw-post url (%versioned-body "tools/call" "2026-07-28" :params '("name" "work"))
+                            "application/json, text/event-stream")))
+        (ok (eql 200 (http-protocol:response-status res)))
+        (ok (equal "no" (http-protocol:response-header res "x-accel-buffering")))
+        (ok (search "text/event-stream" (http-protocol:response-header res "content-type")))))))
+
+(deftest a-streaming-app-answers-the-rest-as-before
+  (with-http-app (url (%streaming-server-app (%busy-server)))
+    (flet ((status (method accept)
+             (http-protocol:response-status
+              (%raw-post url (%versioned-body method "2026-07-28") accept))))
+      (ok (eql 200 (status "tools/list" "text/event-stream")) "no notification")
+      (ok (eql 404 (status "nope/nope" "text/event-stream")) "an error keeps its status")
+      (ok (eql 200 (status "tools/list" "application/json"))))))
+
+(deftest-parametrize a-client-that-left-does-not-stop-the-tool
+    ((head-fails) (t) (nil))
+  ;; the server's responder or writer signals, as on a closed connection
+  (let* ((ran nil)
+         (server (%plain-server))
+         (env (%versioned-env "tools/call" "2026-07-28" :params '("name" "work"))))
+    (mcp-protocol:register-tool
+     server (mcp-protocol:make-mcp-tool
+             "work" :handler (lambda (args)
+                               (declare (ignore args))
+                               (dotimes (i 3)
+                                 (mcp-protocol:send-progress server i :progress-token "p1"))
+                               (setf ran t)
+                               "ok")))
+    (setf (gethash "accept" (getf env :headers)) "text/event-stream")
+    (let ((answer (funcall (mcp-backend-streamable-http:make-mcp-app server :stream t)
+                           (list* :clack.streaming t env)))
+          (heads 0))
+      (ok (functionp answer))
+      (funcall answer (lambda (response)
+                        (declare (ignore response))
+                        (incf heads)
+                        (when head-fails (error "gone"))
+                        (lambda (chunk &key close) (declare (ignore chunk close)) (error "gone"))))
+      (ok ran)
+      (ok (eql 1 heads)))))

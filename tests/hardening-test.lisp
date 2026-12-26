@@ -4,16 +4,30 @@
 ;;; request object (#17), and mcp-protocol 0.8.0 sessions per Mcp-Session-Id
 ;;; (#18). The app is called with Clack envs; no socket.
 
-(defun %env (&key (method :post) body host origin session (port 8080)
+(defun %set-metadata-headers (headers body)
+  "0.9.0 (#34): the headers 2026-07-28 requires, when BODY is such a request."
+  (let* ((msg (ignore-errors (rpc-protocol:decode-message body)))
+         (params (and (hash-table-p msg) (gethash "params" msg)))
+         (meta (and (hash-table-p params) (gethash "_meta" params)))
+         (version (and (hash-table-p meta)
+                       (gethash "io.modelcontextprotocol/protocolVersion" meta))))
+    (when version
+      (setf (gethash "mcp-protocol-version" headers) version
+            (gethash "mcp-method" headers) (gethash "method" msg))
+      (let ((name (or (gethash "name" params) (gethash "uri" params))))
+        (when name (setf (gethash "mcp-name" headers) name))))))
+
+(defun %env (&key (method :post) (body (%discover-body)) host origin session (port 8080)
                (scheme "http") (content-type "application/json"))
   (let ((h (make-hash-table :test 'equal)))
     (setf (gethash "accept" h) "application/json")
     (when host (setf (gethash "host" h) host))
     (when origin (setf (gethash "origin" h) origin))
     (when session (setf (gethash "mcp-session-id" h) session))
+    (%set-metadata-headers h body)
     (list* :request-method method :path-info "/" :url-scheme scheme
            :server-name "127.0.0.1" :server-port port
-           :raw-body (or body (%discover-body)) :headers h
+           :raw-body body :headers h
            (and content-type (list :content-type content-type)))))
 
 (defun %plain-server ()
@@ -129,17 +143,8 @@
     (rpc-protocol:encode-request method object :id id)))
 
 (defun %versioned-env (method version &rest keys)
-  "The POST of %VERSIONED-BODY with the headers 2026-07-28 requires."
-  (let* ((env (%env :host "127.0.0.1:8080"
-                    :body (apply #'%versioned-body method version keys)))
-         (headers (getf env :headers))
-         (params (getf keys :params)))
-    (setf (gethash "mcp-protocol-version" headers) version
-          (gethash "mcp-method" headers) method)
-    (let ((name (loop for (k v) on params by #'cddr
-                      when (member k '("name" "uri") :test #'string=) return v)))
-      (when name (setf (gethash "mcp-name" headers) name)))
-    env))
+  "The POST of %VERSIONED-BODY."
+  (%env :host "127.0.0.1:8080" :body (apply #'%versioned-body method version keys)))
 
 (deftest-parametrize error-statuses
     ((method version status code) :ids ("unknown-modern" "unknown-legacy" "unsupported-version")
@@ -160,6 +165,63 @@
     (ok (eql 400 (first res)))
     (ok (eql -32601 (gethash "code" (gethash "error" msg))))
     (ng (nth-value 1 (gethash "id" msg)) "no id, not null")))
+
+;;; 0.9.0 (#34): the metadata headers
+
+(defun %named-tool-server ()
+  (let ((server (%plain-server)))
+    (dolist (name (list "work" "wörk") server)
+      (mcp-protocol:register-tool
+       server (mcp-protocol:make-mcp-tool
+               name :handler (lambda (args) (declare (ignore args)) "ran"))))))
+
+(deftest-parametrize metadata-headers
+    ((tool header value expected)
+     :ids ("plain" "base64" "base64-of-another" "bad-base64" "empty-base64" "raw-non-ascii"
+           "wrong-case-name" "wrong-case-method" "no-name" "no-method" "no-version"
+           "other-version")
+     ("work" "mcp-name" "work" 200)
+     ("wörk" "mcp-name" "=?base64?d8O2cms=?=" 200)
+     ("work" "mcp-name" "=?base64?d8O2cms=?=" 400)
+     ("work" "mcp-name" "=?base64?!!?=" 400)
+     ("work" "mcp-name" "=?base64?=" 400)
+     ("wörk" "mcp-name" "wörk" 400)
+     ("work" "mcp-name" "WORK" 400)
+     ("work" "mcp-method" "Tools/Call" 400)
+     ("work" "mcp-name" nil 400)
+     ("work" "mcp-method" nil 400)
+     ("work" "mcp-protocol-version" nil 400)
+     ("work" "mcp-protocol-version" "2025-11-25" 400))
+  (let* ((env (%versioned-env "tools/call" "2026-07-28" :params (list "name" tool)))
+         (headers (getf env :headers)))
+    (if value
+        (setf (gethash header headers) value)
+        (remhash header headers))
+    (let ((res (funcall (mcp-backend-streamable-http:make-mcp-app (%named-tool-server)) env)))
+      (ok (eql expected (first res)))
+      (when (eql expected 400)
+        (ok (eql mcp-protocol:+mcp-error-header-mismatch+ (%error-code res)))))))
+
+(deftest a-modern-header-needs-a-modern-body
+  (let ((env (%env :host "127.0.0.1:8080" :body (%whoami-body))))
+    (setf (gethash "mcp-protocol-version" (getf env :headers)) "2026-07-28"
+          (gethash "mcp-method" (getf env :headers)) "tools/call"
+          (gethash "mcp-name" (getf env :headers)) "whoami")
+    (ok (eql 400 (first (funcall (mcp-backend-streamable-http:make-mcp-app (%whoami-server))
+                                 env))))))
+
+(deftest a-resource-uri-is-what-mcp-name-is-checked-against
+  ;; a stray "name" param must not stand in for the URI
+  (let ((env (%versioned-env "resources/read" "2026-07-28"
+                             :params '("uri" "memo://secret" "name" "memo://open"))))
+    (setf (gethash "mcp-name" (getf env :headers)) "memo://open")
+    (ok (eql 400 (first (funcall (mcp-backend-streamable-http:make-mcp-app (%plain-server))
+                                 env))))))
+
+(deftest older-requests-need-no-metadata-headers
+  (let ((env (%env :host "127.0.0.1:8080" :body (%whoami-body))))
+    (ok (eql 200 (first (funcall (mcp-backend-streamable-http:make-mcp-app (%whoami-server))
+                                 env))))))
 
 (deftest-parametrize progress-before-an-error-is-sent
     ((condition code)

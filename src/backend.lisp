@@ -214,36 +214,60 @@ the test, or a principal on one side only, refuses. Two anonymous callers (no
   (%json-answer 400 (rpc-protocol:encode-error-response
                      mcp-protocol:+mcp-error-header-mismatch+ message :id id)))
 
+;;; 0.9.0 (#34): the request metadata headers of 2026-07-28. A proxy routes or
+;;; filters on them, so they must say what the body says: a modern request without
+;;; one, or with another value (case counts), answers 400 / -32020. Mcp-Name can
+;;; carry any string: one that is not plain visible ASCII goes as
+;;; =?base64?<UTF-8 in Base64>?=. The older versions define no Mcp-Method or
+;;; Mcp-Name; when such a request has them they are compared all the same.
+
+(defun %header-text-p (string)
+  "True when STRING has only visible ASCII, spaces and tabs."
+  (every (lambda (char) (or (char<= #\Space char #\~) (char= char #\Tab))) string))
+
+(defun %base64-sentinel-p (string)
+  (and (uiop:string-prefix-p "=?base64?" string)
+       (uiop:string-suffix-p string "?=")))
+
+(defun %encode-header-value (string)
+  "STRING as a header value: itself, or the Base64 sentinel when it is not safe."
+  (if (and (%header-text-p string)
+           (string= string (string-trim '(#\Space #\Tab) string))
+           (not (%base64-sentinel-p string)))
+      string
+      (format nil "=?base64?~a?="
+              (encoding-protocol:encode (encoding-protocol:encode-utf-8 string)
+                                        :encoding :base64))))
+
+(defun %decode-header-value (value)
+  "The string VALUE stands for, or NIL when it is malformed."
+  (cond
+    ((not (%header-text-p value)) nil)
+    ((%base64-sentinel-p value)
+     (let ((start (length "=?base64?")) (end (- (length value) (length "?="))))
+       (and (<= start end)
+            (handler-case
+                (encoding-protocol:decode-utf-8-strict
+                 (encoding-protocol:decode (subseq value start end) :encoding :base64))
+              (encoding-protocol:encoding-error () nil)))))
+    (t value)))
+
+(defun %param-string (params key)
+  (when (hash-table-p params)
+    (let ((v (gethash key params)))
+      (and (stringp v) v))))
+
 (defun %body-version (params)
-  "The protocol version PARAMS' _meta names, or NIL."
-  (mcp-protocol:param (mcp-protocol:param params "_meta")
-                      "io.modelcontextprotocol/protocolVersion"))
+  "The protocol version string PARAMS' _meta names, or NIL."
+  (%param-string (mcp-protocol:param params "_meta")
+                 "io.modelcontextprotocol/protocolVersion"))
 
-(defun %check-mcp-headers (env method params id)
-  "HeaderMismatch (-32020) / HTTP 400 when MCP-* disagrees with the JSON-RPC body."
-  (let ((h-ver (%header env "mcp-protocol-version"))
-        (h-method (%header env "mcp-method"))
-        (h-name (%header env "mcp-name"))
-        (b-ver (mcp-protocol:param (mcp-protocol:param params "_meta")
-                                   "io.modelcontextprotocol/protocolVersion"))
-        (b-name (or (mcp-protocol:param params "name")
-                    (mcp-protocol:param params "uri"))))
-    (cond
-      ((and h-ver b-ver (not (string-equal h-ver b-ver)))
-       (%header-mismatch id "MCP-Protocol-Version does not match _meta.protocolVersion"))
-      ((and h-method method (not (string-equal h-method method)))
-       (%header-mismatch id "Mcp-Method does not match JSON-RPC method"))
-      ((and h-name b-name (member method '("tools/call" "prompts/get" "resources/read")
-                                  :test #'string=)
-            (not (string-equal h-name b-name)))
-       (%header-mismatch id "Mcp-Name does not match tool/prompt name or resource URI"))
-      (t nil))))
-
-;;; 0.9.0 (#35): one place builds the answer to a dispatched method, for success
-;;; and error alike, from the encoded response, the notifications sent on the way
-;;; and the status 2026-07-28 asks for. A notification is never answered with a
-;;; response: 202, or 400 with an error body that has no id. Requests of the older
-;;; versions keep 200 for -32601.
+(defun %body-name (method params)
+  "What Mcp-Name mirrors: the tool or prompt name, or the resource URI; else NIL."
+  (cond ((member method '("tools/call" "prompts/get") :test #'string=)
+         (%param-string params "name"))
+        ((string= method "resources/read")
+         (%param-string params "uri"))))
 
 (defun %modern-request-p (env method params)
   "True for a request of the stateless era (2026-07-28 on): its _meta or its
@@ -253,6 +277,37 @@ MCP-Protocol-Version header says so. INITIALIZE belongs to the older versions."
            (or (mcp-protocol:modern-protocol-version-p (%body-version params))
                (mcp-protocol:modern-protocol-version-p
                 (%header env "mcp-protocol-version"))))))
+
+(defun %check-mcp-headers (env method params id id-present)
+  "HeaderMismatch (-32020) / HTTP 400 when an MCP header disagrees with the
+JSON-RPC body, or a modern request lacks one; else NIL. A notification needs none."
+  (let ((required (and id-present (%modern-request-p env method params)))
+        (version (%header env "mcp-protocol-version"))
+        (name (%header env "mcp-name"))
+        (body-version (%body-version params))
+        (body-name (%body-name method params)))
+    (flet ((check (header value body-value)
+             (let ((problem (cond ((and value body-value)
+                                   (unless (string= value body-value)
+                                     "does not match the request body"))
+                                  ((not required) nil)
+                                  (body-value "is missing"))))
+               (when problem
+                 (return-from %check-mcp-headers
+                   (%header-mismatch (if id-present id :omit)
+                                     (format nil "~a ~a" header problem)))))))
+      (check "MCP-Protocol-Version" version
+             ;; a header that names a version the body does not is a mismatch too
+             (or body-version (and required "")))
+      (check "Mcp-Method" (%header env "mcp-method") method)
+      (check "Mcp-Name" (and name (or (%decode-header-value name) "")) body-name))
+    nil))
+
+;;; 0.9.0 (#35): one place builds the answer to a dispatched method, for success
+;;; and error alike, from the encoded response, the notifications sent on the way
+;;; and the status 2026-07-28 asks for. A notification is never answered with a
+;;; response: 202, or 400 with an error body that has no id. Requests of the older
+;;; versions keep 200 for -32601.
 
 (defun %condition-response (condition id)
   "→ (values MESSAGE CODE), the encoded error response for CONDITION. Any
@@ -323,7 +378,7 @@ stays on the server (0.5.0, #17)."
          (params (if (hash-table-p raw-params) raw-params (mcp-protocol:json-object)))
          (id-present (nth-value 1 (gethash "id" msg)))
          (id (gethash "id" msg)))
-    (let ((mismatch (%check-mcp-headers env method params id)))
+    (let ((mismatch (%check-mcp-headers env method params id id-present)))
       (when mismatch
         (return-from %answer-message mismatch)))
     (flet ((run () (%run-method server env method params id id-present))
@@ -672,26 +727,18 @@ last other response, or NIL. The caller closes BODY."
                  (setf last-response msg))))
     last-response))
 
-(defun %param-string (params key)
-  (when (hash-table-p params)
-    (let ((v (gethash key params)))
-      (and (stringp v) v))))
-
-(defun %mcp-name-for (method params default)
-  "Modern HTTP: Mcp-Name is the tool/prompt name or resource URI, not the client name."
-  (or (and (member method '("tools/call" "prompts/get") :test #'string=)
-           (%param-string params "name"))
-      (and (string= method "resources/read")
-           (%param-string params "uri"))
-      default))
-
 (defun %mcp-headers (transport method &optional params)
   (let ((headers `(("content-type" . "application/json")
                    ("accept" . "application/json, text/event-stream")
-                   ("MCP-Protocol-Version" . ,(transport-protocol-version transport))
+                   ;; 0.9.0 (#34): the version the body names
+                   ("MCP-Protocol-Version" . ,(or (%body-version params)
+                                                  (and (string= method "initialize")
+                                                       (%param-string params "protocolVersion"))
+                                                  (transport-protocol-version transport)))
                    ("Mcp-Method" . ,method)
-                   ("Mcp-Name" . ,(%mcp-name-for method params
-                                                 (transport-mcp-name transport)))))
+                   ("Mcp-Name" . ,(%encode-header-value
+                                   (or (%body-name method params)
+                                       (transport-mcp-name transport))))))
         (sid (transport-session-id transport)))
     ;; 0.9.0 (#37): INITIALIZE opens a session, so it never names one.
     (when (and sid (string/= method "initialize"))

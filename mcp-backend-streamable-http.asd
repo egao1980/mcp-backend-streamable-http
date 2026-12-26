@@ -25,7 +25,9 @@
                "event-protocol"
                (:version "http-server-protocol" "0.10.0") "babel"
                ;; 0.8.1 (#30): the endpoint's origin (http-protocol already loads it).
-               "quri")
+               "quri"
+               ;; 0.9.0 (#34): Mcp-Name in Base64.
+               (:version "encoding-protocol" "0.3.0"))
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"

@@ -5,7 +5,8 @@ Streamable HTTP backend for [`mcp-protocol`](https://github.com/egao1980/mcp-pro
 Client POSTs send `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`.
 `Mcp-Name` is the tool/prompt name or resource URI for `tools/call` /
 `prompts/get` / `resources/read`. Legacy servers that return `Mcp-Session-Id`
-are echoed on later requests. Dual-era: modern `2026-07-28` and legacy
+are echoed on later requests. An `Mcp-Name` that is not plain visible ASCII (a tool
+`wörk`) is sent as `=?base64?d8O2cms=?=` and decoded by the server (0.9.0). Dual-era: modern `2026-07-28` and legacy
 `2025-11-25`.
 
 Server MUST-gaps:
@@ -13,7 +14,7 @@ Server MUST-gaps:
 - `Host` not one of the server's names, or `Origin` not one of them → **403** (0.5.0, below; since 0.5.1 the guard is `middleware-cors:wrap-origin-guard`).
 - A body that is not a JSON-RPC 2.0 request object → **400** with `-32700` (not JSON) or `-32600` (batch, scalar, `jsonrpc` not `"2.0"`, non-string `method`, bad `id` or `params`); the checks are `rpc-protocol-json:classify-request` (0.5.1). Batches are not taken. Any other server fault → `-32603` "internal error", its text kept on the server (`rpc-protocol-json:encode-condition-response`). Client side: a reply of any other shape signals `rpc-error` (`rpc-protocol-json:response-result`).
 - A POST whose `Content-Type` is not `application/json` (missing included) → **415** (0.6.0, `http-server-protocol:request-body-text :require-type`, http-server-protocol 0.10.0). Breaking: in-process callers must put `:content-type` in the env.
-- Header/body mismatch → JSON-RPC **`-32020` HeaderMismatch**, HTTP **400**.
+- Header/body mismatch → JSON-RPC **`-32020` HeaderMismatch**, HTTP **400**. Values compare exactly, case included (0.9.0). A 2026-07-28 request (its `_meta` or its `MCP-Protocol-Version` header says so) must have all three headers (`Mcp-Name` for the three methods above); one that is missing is a mismatch too. Requests of older versions need none, notifications neither.
 - Notification POST (no JSON-RPC `id`) → **202** empty body; one the server cannot take → **400**, the error body without an `id` (0.9.0).
 - Error statuses (0.9.0): unsupported protocol version (`-32022`) → **400**. On 2026-07-28 requests, unknown method (`-32601`) → **404**, missing client capability → **400**. Older versions keep 200 for these two. Everything else is a 200 with the JSON-RPC error.
 - Notifications sent before a request fails come first in the SSE answer, then the error (0.9.0).

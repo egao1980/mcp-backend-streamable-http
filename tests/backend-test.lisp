@@ -162,7 +162,7 @@
 (deftest tools-call-invalid-schema-is-32602
   "mcp-error from inputSchema must not collapse to -32603 via make-rpc-app."
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%echo-server)))
-         (headers (%headers))
+         (headers (%call-headers "application/json"))
          (body (rpc-protocol:encode-request
                 "tools/call"
                 (mcp-protocol:json-object

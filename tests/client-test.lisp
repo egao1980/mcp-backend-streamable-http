@@ -150,6 +150,37 @@
                 :url "http://mcp.test/" :headers "Authorization: x")
                'type-error)))
 
+;;; 0.9.0 (#34): Mcp-Name in the Base64 sentinel
+
+(deftest-parametrize mcp-name-header-values
+    ((name value)
+     ;; the spec's table
+     ("us-west1" "us-west1")
+     ("Hello, 世界" "=?base64?SGVsbG8sIOS4lueVjA==?=")
+     (" padded " "=?base64?IHBhZGRlZCA=?=")
+     ((format nil "line1~%line2") "=?base64?bGluZTEKbGluZTI=?=")
+     ("=?base64?literal?=" "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="))
+  (with-loopback (backend (%scripted-app
+                           (lambda (method id)
+                             (declare (ignore method))
+                             (list (rpc-protocol:encode-response (%obj "content" #()) :id id)))))
+    (mcp-protocol:call-tool (%connect :era :modern) name nil)
+    (ok (equal value (%request-header (first (loopback-requests backend)) "Mcp-Name")))))
+
+(deftest a-non-ascii-tool-is-callable
+  (let ((app (mcp-backend-streamable-http:make-mcp-app
+              (%named-tool-server) :path "/mcp" :allowed-hosts '("mcp.test"))))
+    (with-loopback (backend app)
+      (declare (ignorable backend))
+      (ok (equal "ran" (%tool-text (mcp-protocol:call-tool (%connect :era :modern)
+                                                           "wörk" nil)))))))
+
+(deftest initialize-names-its-own-version
+  (with-loopback (backend (%busy-app))
+    (mcp-protocol:mcp-initialize (%connect :era :legacy))
+    (ok (equal "2025-11-25" (%request-header (first (last (loopback-requests backend)))
+                                             "MCP-Protocol-Version")))))
+
 ;;; server notifications
 
 (deftest sse-notifications-reach-the-client-in-order

@@ -73,7 +73,7 @@ Server MUST-gaps:
 
 - **Host / Origin (DNS rebinding).** The `Host` header must be `localhost`, `127.0.0.1` or `[::1]` at the bound port, or a name in `:allowed-hosts` (`"name"` = at the bound port, `"name:port"` exact). Names and ports compare exactly, no prefixes. A missing or malformed `Host` is refused. An `Origin`, when sent, must name an allowed host too; `:allowed-origins` replaces that rule with an exact list. `:allowed-hosts :any` drops the Host check (a proxy checks it); `Origin` must then match `Host`.
 - **Sessions** (mcp-protocol 0.8.0). A successful `initialize` answers `Mcp-Session-Id`; requests that carry it run in that session (`mcp-protocol:*mcp-session*`): subscriptions, log level, protocol version. Unknown or expired id → **404**. `DELETE` with the id → **204**, state dropped. Idle for `:session-timeout` seconds (3600; NIL = never) → dropped. A request without an id runs in a session of its own, so clients never share state. Ids come from `:session-id-function`; the default draws from secrets-protocol's CSPRNG and returns NIL (stateless server) when no secrets backend is installed. Capped by the server's `:max-sessions`.
-- `mcp-serve` / `backend-mcp-serve` take `:allowed-hosts :allowed-origins :authenticate :session-id-function :session-timeout`, like `make-mcp-app`, and return the `http-server-protocol` server (`server-port`, `stop`; `:port 0` picks a free port). They serve on `http-server-protocol:*http-server-backend*`, or on **http-server-backend-async** (a declared dependency) when that is NIL (0.7.0). Nothing is loaded at run time. 0.7.0 drops the `/hunchentoot` subsystem and `mcp-http-server-required`: to serve on Hunchentoot, load `http-server-backend-hunchentoot` and bind `*http-server-backend*`.
+- `mcp-serve` / `backend-mcp-serve` take `:allowed-hosts :allowed-origins :authenticate :principal-test :session-id-function :session-timeout`, like `make-mcp-app`, and return the `http-server-protocol` server (`server-port`, `stop`; `:port 0` picks a free port). They serve on `http-server-protocol:*http-server-backend*`, or on **http-server-backend-async** (a declared dependency) when that is NIL (0.7.0). Nothing is loaded at run time. 0.7.0 drops the `/hunchentoot` subsystem and `mcp-http-server-required`: to serve on Hunchentoot, load `http-server-backend-hunchentoot` and bind `*http-server-backend*`.
 
 ```lisp
 (mcp-protocol:mcp-serve server :host "0.0.0.0" :port 8080
@@ -84,7 +84,8 @@ Server MUST-gaps:
 
 - `:authenticate` on `make-mcp-app` / `mcp-serve`: a function of the Clack env → a principal, or NIL → **401** with `WWW-Authenticate: Bearer`. Checked after the Host / Origin guard, before the session and the body. Without it every caller is anonymous.
 - Handlers (tools, resources, prompts) read the principal as `rpc-protocol:*rpc-principal*` (rpc-protocol 0.3.0, as in rpc-backend-http and a2a-protocol). Never take it from the request payload.
-- A session serves only the principal that opened it (`equal`); another principal with that `Mcp-Session-Id` gets **404**, as for an unknown id.
+- A session serves only the principal that opened it; another principal with that `Mcp-Session-Id` gets **404**, as for an unknown id.
+- `:principal-test` (0.9.0, default `equal`): a function of the opener's and the caller's principal, true when they are the same. Strings, keywords and numbers need none; an `:authenticate` that builds a fresh object per request (a claims table, a struct) does, or every call after `initialize` gets 404. An error in it refuses the caller.
 - `(bearer-authenticator tokens)`: the stock function. TOKENS is an alist or hash table of token string → principal (non-NIL; an empty token or a NIL principal is a `type-error`), copied when called. `Authorization: Bearer <token>` (scheme in any case); every token is compared, each with `secrets-protocol:constant-time-equal`.
 - Paths outside the MCP app (`/health` and the like) are the caller's own routing.
 
@@ -93,6 +94,11 @@ Server MUST-gaps:
                                :allowed-hosts '("mcp.lan")
                                :authenticate (mcp-backend-streamable-http:bearer-authenticator
                                               '(("tok-mac" . "mac") ("tok-win" . "win"))))
+;; a fresh claims table per request: compare the subject
+(mcp-backend-streamable-http:make-mcp-app
+ server :authenticate #'verify-jwt
+        :principal-test (lambda (opener caller)
+                          (equal (gethash "sub" opener) (gethash "sub" caller))))
 ;; in a tool handler:
 (lambda (args) (declare (ignore args)) (format nil "hello ~a" rpc-protocol:*rpc-principal*))
 ```

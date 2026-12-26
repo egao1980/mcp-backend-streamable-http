@@ -1,5 +1,5 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.8.1"
+  :version "0.9.0"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / SSE read as it arrives): caller headers, the server's notifications and requests routed to the client while a stream is open, the GET stream (OPEN-SERVER-STREAM), legacy HTTP+SSE (2024-11-05) servers spoken after a probe"
   :author "Nikolai Matiushev"
   :license "MIT"

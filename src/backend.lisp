@@ -130,9 +130,10 @@ refuses as a request."
 ;;; Ids are capped by the server's :MAX-SESSIONS: past it initialize still
 ;;; succeeds, without an id.
 
-(defstruct (%sessions (:constructor %make-sessions (id-function timeout)))
+(defstruct (%sessions (:constructor %make-sessions (id-function timeout principal-test)))
   id-function
   timeout
+  principal-test
   (table (make-hash-table :test 'equal))
   (lock (concurrency-protocol:make-lock :name "mcp-http-sessions")))
 
@@ -157,13 +158,25 @@ refuses as a request."
     (dolist (id expired)
       (mcp-protocol:end-mcp-session server id))))
 
+(defun %same-principal-p (sessions opener caller)
+  "True when CALLER may use OPENER's session: :PRINCIPAL-TEST says so. An error in
+the test, or a principal on one side only, refuses. Two anonymous callers (no
+:AUTHENTICATE) are the same."
+  (if (and opener caller)
+      (handler-case (funcall (%sessions-principal-test sessions) opener caller)
+        (error () nil))
+      (and (null opener) (null caller))))
+
 (defun %touch-session (sessions id principal)
-  "T when ID is a live session opened by PRINCIPAL (EQUAL); its idle clock starts again."
-  (concurrency-protocol:with-lock ((%sessions-lock sessions))
-    (let ((entry (gethash id (%sessions-table sessions))))
-      (when (and entry (equal (cdr entry) principal))
-        (setf (car entry) (%now))
-        t))))
+  "T when ID is a live session PRINCIPAL may use; its idle clock starts again."
+  (flet ((entry () (gethash id (%sessions-table sessions))))
+    (let ((entry (concurrency-protocol:with-lock ((%sessions-lock sessions)) (entry))))
+      ;; The caller's test runs outside the lock.
+      (when (and entry (%same-principal-p sessions (cdr entry) principal))
+        (concurrency-protocol:with-lock ((%sessions-lock sessions))
+          (when (eq entry (entry))
+            (setf (car entry) (%now))
+            t))))))
 
 (defun %add-session (server sessions id principal)
   "Record ID as PRINCIPAL's session. NIL when SERVER's :MAX-SESSIONS ids are live."
@@ -363,6 +376,7 @@ refuses as a request."
                 (setf found (cdr entry))))))))))
 
 (defun make-mcp-app (server &key path allowed-origins allowed-hosts authenticate
+                              (principal-test #'equal)
                               (session-id-function #'%default-session-id)
                               (session-timeout 3600))
   "Clack app: POST JSON-RPC. Accept: text/event-stream → SSE message event.
@@ -373,7 +387,10 @@ refuses as a request."
    function of the env → principal, or NIL → 401 with WWW-Authenticate: Bearer
    (see BEARER-AUTHENTICATOR); without it every caller is anonymous (NIL). The
    principal is RPC-PROTOCOL:*RPC-PRINCIPAL* in the handlers, and a session
-   serves only the principal that opened it (another gets 404). Header/body mismatch →
+   serves only the principal that opened it (another gets 404). PRINCIPAL-TEST
+   (0.9.0, default EQUAL), a function of the opener's and the caller's principal,
+   says whether they are the same; an AUTHENTICATE that builds a fresh object per
+   request needs one. An error in it refuses the caller (404). Header/body mismatch →
    -32020 / 400. A body RPC-PROTOCOL-JSON:CLASSIFY-REQUEST refuses (not JSON, a
    batch, not a JSON-RPC 2.0 request object, params not an object) → 400 with
    -32700 / -32600; a client's answer to a server request → 202.
@@ -391,7 +408,8 @@ refuses as a request."
   (check-type allowed-origins list)
   (check-type session-timeout (or null (real 0)))
   (check-type authenticate (or null function symbol))
-  (let* ((sessions (%make-sessions session-id-function session-timeout))
+  (check-type principal-test (and (or function symbol) (not null)))
+  (let* ((sessions (%make-sessions session-id-function session-timeout principal-test))
          (guarded
            (middleware-cors:wrap-origin-guard
             (lambda (env)
@@ -1131,7 +1149,7 @@ response comes on the stream. TIMEOUT bounds the POST and the wait."
 (defmethod mcp-protocol:backend-mcp-serve
     ((backend streamable-http-mcp-backend) server
      &key (host "127.0.0.1") (port 8080) (path "/")
-       allowed-origins allowed-hosts authenticate
+       allowed-origins allowed-hosts authenticate (principal-test #'equal)
        (session-id-function #'%default-session-id) (session-timeout 3600))
   "Serve SERVER over HTTP (MAKE-MCP-APP; its keys pass through, :AUTHENTICATE too).
    On HTTP-SERVER-PROTOCOL:*HTTP-SERVER-BACKEND*, or http-server-backend-async
@@ -1140,6 +1158,7 @@ response comes on the stream. TIMEOUT bounds the POST and the wait."
                                                    :allowed-origins allowed-origins
                                                    :allowed-hosts allowed-hosts
                                                    :authenticate authenticate
+                                                   :principal-test principal-test
                                                    :session-id-function session-id-function
                                                    :session-timeout session-timeout)
                               :host host :port port

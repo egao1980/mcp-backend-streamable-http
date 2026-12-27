@@ -150,9 +150,9 @@ Log lines go to log-protocol, logger `MCP-BACKEND-STREAMABLE-HTTP`:
 | warn | a tool answered `isError`; `initialize` opened no session (`:max-sessions`); client: a notification handler failed, an event was not JSON, an answer to a server request did not arrive, the stream reader failed |
 | info | request refused (401, 404 session), a client left a streamed answer, a server stream ended, a DELETE failed |
 
-Lines never carry tokens, principals, session ids or params. An error's own text is logged as it is.
+Lines never carry tokens, principals, session ids or params. An error from a function of the application (a method's handler, a principal test, a client-side handler) is logged by its type: its text can hold the arguments (0.9.1, #43). To see the text, log it in the handler. Connection errors are logged with their text.
 
-telemetry-protocol spans: one per method the server runs (`:server`) and per message the client sends (`:client`), named `tools/call add` or `tools/list`, with `mcp.method.name`, `jsonrpc.request.id`, `mcp.protocol.version`, `gen_ai.tool.name`. A tool's `isError` sets `error.type` = `tool_error`.
+telemetry-protocol spans: one per method the server runs (`:server`) and per message the client sends (`:client`), named `tools/call add` or `tools/list`, with `mcp.method.name`, `jsonrpc.request.id`, `mcp.protocol.version`, `gen_ai.tool.name`. A tool's `isError` sets `error.type` = `tool_error`. A failed method's span has `exception.type` and no `exception.message`; so have the spans your handler opens, unless it binds `telemetry-protocol:*record-exception-messages*` to T.
 
 ## License
 

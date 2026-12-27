@@ -306,8 +306,10 @@ answer) gets 202."
               (mcp-backend-streamable-http:transport-on-request transport)
               (lambda (method params) (declare (ignore method params)) (error "sampler broke")))
         (ok (null (mcp-protocol:list-tools client)) "the call itself is fine")))
-    (dolist (needle '("hook broke" "not JSON" "sampler broke" "HTTP 500"))
-      (ok (eql 1 (%count-of needle (text))) needle))))
+    (dolist (needle '("notification handler failed" "not JSON"
+                      "handler of a server request failed" "HTTP 500"))
+      (ok (eql 1 (%count-of needle (text))) needle))
+    (ng (search "broke" (text)) "the text of a handler's error is not logged (#43)")))
 
 (deftest the-app-accepts-a-client-answer
   (let* ((app (mcp-backend-streamable-http:make-mcp-app (%busy-server)))

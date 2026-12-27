@@ -85,6 +85,20 @@ POSTed there: the caller's headers would go with it."))
 (defun %condition-text (condition)
   (format nil "~a: ~a" (type-of condition) condition))
 
+(defun %condition-type (condition)
+  "What a log line says of an error an application's function signalled. Its text
+can hold the arguments or the content of the request (0.9.1, #43)."
+  (princ-to-string (type-of condition)))
+
+(defmacro %with-method-span ((method params kind id) &body body)
+  "BODY in the span of one MCP method. A span keeps the type of an error and not its
+text (0.9.1, #43); that holds for the spans opened within BODY as well."
+  `(let ((telemetry-protocol:*record-exception-messages* nil))
+     (telemetry-protocol:with-span ((%span-name ,method ,params)
+                                    :kind ,kind
+                                    :attributes (%span-attributes ,method ,params ,id))
+       ,@body)))
+
 (defun %call-tool-name (method params)
   "The tool a tools/call names, or NIL."
   (and (string= method "tools/call") (%param-string params "name")))
@@ -178,7 +192,7 @@ the test, or a principal on one side only, refuses. Two anonymous callers (no
       (handler-case (funcall (%sessions-principal-test sessions) opener caller)
         (error (c)
           (log-protocol:log-error "principal test failed, caller refused"
-                                  :condition (%condition-text c))
+                                  :condition (%condition-type c))
           nil))
       (and (null opener) (null caller))))
 
@@ -399,17 +413,15 @@ it: then the second value is the Clack response, NIL when it is already sent."
 (defun %dispatch (server method params id)
   "MCP-PROTOCOL:DISPATCH-MCP-METHOD in a span. A tool's own error is a result
 (isError), not a condition: it is logged by the tool's name."
-  (telemetry-protocol:with-span ((%span-name method params)
-                                 :kind :server
-                                 :attributes (%span-attributes method params id))
-    (let ((result (mcp-protocol:dispatch-mcp-method server method params)))
-      (when (and (string= method "tools/call") (eq t (mcp-protocol:param result "isError")))
-        (telemetry-protocol:set-span-attribute
-         telemetry-protocol:*telemetry-backend* telemetry-protocol:*current-span*
-         telemetry-protocol:+error-type+ "tool_error")
-        (log-protocol:warn "tool answered with an error"
-                           :tool (%call-tool-name method params) :id id))
-      result)))
+  (%with-method-span (method params :server id)
+                     (let ((result (mcp-protocol:dispatch-mcp-method server method params)))
+                       (when (and (string= method "tools/call") (eq t (mcp-protocol:param result "isError")))
+                         (telemetry-protocol:set-span-attribute
+                          telemetry-protocol:*telemetry-backend* telemetry-protocol:*current-span*
+                          telemetry-protocol:+error-type+ "tool_error")
+                         (log-protocol:warn "tool answered with an error"
+                                            :tool (%call-tool-name method params) :id id))
+                       result)))
 
 (defun %run-method (server env method params id id-present &optional responder)
   "Dispatch METHOD → (values RESPONSE OK-P). RESPONSE is NIL when it went out
@@ -428,7 +440,7 @@ through RESPONDER, event by event."
           (error (c)
             (unless (typep c '(or mcp-protocol:mcp-error rpc-protocol:rpc-error))
               (log-protocol:log-error "method failed" :method method :id id
-                                                      :condition (%condition-text c)))
+                                                      :condition (%condition-type c)))
             (%condition-response c (if id-present id :omit))))
       (multiple-value-bind (notified response)
           (and events (%finish-events events message))
@@ -769,7 +781,7 @@ goes through %HANDLE-SSE-BODY."
                    (unless (typep c 'rpc-protocol:rpc-error)
                      (log-protocol:log-error "handler of a server request failed"
                                              :method method :id id
-                                             :condition (%condition-text c)))
+                                             :condition (%condition-type c)))
                    (rpc-protocol-json:encode-condition-response c :id id)))))
     ;; The reply's own HTTP answer (202) carries nothing for us; a failure to
     ;; deliver it must not cost the call it arrived in.
@@ -809,7 +821,7 @@ to ON-REQUEST with its answer POSTed at once. → MSG when it is a response, els
              (handler-case (funcall fn method (gethash "params" msg))
                (error (c)
                  (log-protocol:warn "notification handler failed"
-                                    :method method :condition (%condition-text c))))))
+                                    :method method :condition (%condition-type c))))))
          nil)))))
 
 (defun %response-for-p (msg id)
@@ -972,15 +984,13 @@ backend streams (:WANT-STREAM T), and the caller closes it."
     result))
 
 (defun %post (transport method params &key timeout id notify)
-  (telemetry-protocol:with-span ((%span-name method params)
-                                 :kind :client
-                                 :attributes (%span-attributes method params id))
-    (let ((result (if (eq :sse (%transport-kind transport))
-                      (%legacy-send transport method params :timeout timeout :id id :notify notify)
-                      (%streamable-send transport method params :timeout timeout :id id :notify notify))))
-      (if (and (string= method "tools/list") (%modern-params-p params))
-          (%take-tool-marks transport result)
-          result))))
+  (%with-method-span (method params :client id)
+                     (let ((result (if (eq :sse (%transport-kind transport))
+                                       (%legacy-send transport method params :timeout timeout :id id :notify notify)
+                                       (%streamable-send transport method params :timeout timeout :id id :notify notify))))
+                       (if (and (string= method "tools/list") (%modern-params-p params))
+                           (%take-tool-marks transport result)
+                           result))))
 
 (defun %error-message (text content-type)
   "The JSON-RPC error message in TEXT, a non-2xx answer's body, or NIL. Only a

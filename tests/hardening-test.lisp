@@ -389,9 +389,12 @@
                       "resources/read" (mcp-protocol:json-object "uri" "memo://boom"))))
       (ok (search "internal error" (first (third res))))
       (ng (search "disk" (first (third res))))
-      (ok (eql 1 (%count-of "disk is full" (text))))
+      (ok (eql 1 (%count-of "method failed" (text))))
       (ok (search "ERROR" (text)))
       (ok (search "resources/read" (text)))
+      (ok (search (princ-to-string (type-of (make-condition 'simple-error))) (text))
+          "the type of the error")
+      (ng (search "disk is full" (text)) "not its text (#43)")
       (ng (search "memo://boom" (text)) "no params"))))
 
 (deftest a-tool-error-and-refusals-are-logged
@@ -425,3 +428,41 @@
       (ok (search "tool_error"
                   (prin1-to-string (telemetry-protocol:telemetry-span-attributes tool))))
       (ok (eq :error (telemetry-protocol:telemetry-span-status read))))))
+
+;;; #43: the text of an error can hold an argument or content of the request.
+
+(defun %span-texts (span)
+  "The attributes of SPAN and of its events, printed."
+  (prin1-to-string
+   (cons (telemetry-protocol:telemetry-span-attributes span)
+         (mapcar #'telemetry-protocol:telemetry-event-attributes
+                 (telemetry-protocol:telemetry-span-events span)))))
+
+(defun %quoting-server ()
+  "A prompt whose handler signals an error that quotes its argument."
+  (let ((server (%plain-server)))
+    (mcp-protocol:register-prompt
+     server (mcp-protocol:make-mcp-prompt
+             "greet"
+             :handler (lambda (args)
+                        (error "cannot greet ~a" (mcp-protocol:param args "name")))))
+    server))
+
+(deftest an-argument-in-an-error-stays-out-of-spans-and-logs
+  (with-log-text (text)
+    (let* ((telemetry-protocol:*telemetry-backend*
+             (telemetry-protocol:make-recording-telemetry-backend))
+           (telemetry-protocol:*record-exception-messages* t)
+           (res (%post (mcp-backend-streamable-http:make-mcp-app (%quoting-server)) nil
+                       "prompts/get"
+                       (mcp-protocol:json-object
+                        "name" "greet"
+                        "arguments" (mcp-protocol:json-object "name" "s3cr3t-name"))))
+           (spans (telemetry-protocol:recorded-spans telemetry-protocol:*telemetry-backend*))
+           (span (find :server spans :key #'telemetry-protocol:telemetry-span-kind)))
+      (ok (search "internal error" (first (third res))))
+      (ok (eq :error (telemetry-protocol:telemetry-span-status span)))
+      (ok (search "exception.type" (%span-texts span)) "the span has the error's type")
+      (ok (notany (lambda (s) (search "s3cr3t-name" (%span-texts s))) spans) "and no text")
+      (ok (eql 1 (%count-of "method failed" (text))))
+      (ng (search "s3cr3t-name" (text)) "nor has the log"))))

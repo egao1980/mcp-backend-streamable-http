@@ -436,7 +436,8 @@ through RESPONDER, event by event."
                         (%send-event events (rpc-protocol:encode-notification
                                              note-method note-params))))))
               (rpc-protocol:encode-response
-               (%dispatch server method params id) :id id))
+               (let ((mcp-protocol:*mcp-request-id* (and id-present id))) ; 0.10.0: for notifications/cancelled
+                 (%dispatch server method params id)) :id id))
           (error (c)
             (unless (typep c '(or mcp-protocol:mcp-error rpc-protocol:rpc-error))
               (log-protocol:log-error "method failed" :method method :id id

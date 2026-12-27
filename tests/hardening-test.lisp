@@ -319,6 +319,56 @@
     (ok (let ((mcp-protocol:*mcp-session* b))
           (mcp-protocol:log-level-enabled-p server "info")))))
 
+(defun %cancelable-call (cancel-session-of &key (cancel-id 7))
+  "Run a waiting tool as request 7 of a first session; meanwhile POST a cancel of
+CANCEL-ID from (funcall CANCEL-SESSION-OF first second). → the tool's text and the
+cancel's status."
+  (let* ((server (%plain-server))
+         (app (%session-app server))
+         (first (%open-session app))
+         (second (%open-session app))
+         (started (bt:make-semaphore))
+         (response nil))
+    (mcp-protocol:register-tool
+     server (mcp-protocol:make-mcp-tool
+             "wait" :input-schema (mcp-protocol:json-object "type" "object")
+             :handler (lambda (arguments)
+                        (declare (ignore arguments))
+                        (bt:signal-semaphore started)
+                        (loop repeat 100
+                              when (mcp-protocol:mcp-request-cancelled-p)
+                                do (return "cancelled")
+                              do (sleep 0.01)
+                              finally (return "done")))))
+    (let ((thread (bt:make-thread
+                   (lambda ()
+                     (setf response (%post app first "tools/call"
+                                           (mcp-protocol:json-object
+                                            "name" "wait" "arguments" (mcp-protocol:json-object)))))
+                   :name "mcp http cancel test")))
+      (bt:wait-on-semaphore started :timeout 10)
+      (let ((status (first (funcall app (%env :host "127.0.0.1:8080"
+                                              :session (funcall cancel-session-of first second)
+                                              :body (rpc-protocol:encode-notification
+                                                     "notifications/cancelled"
+                                                     (mcp-protocol:json-object "requestId" cancel-id)))))))
+        (bt:join-thread thread)
+        (values (gethash "text" (elt (gethash "content"
+                                              (gethash "result" (rpc-protocol:decode-message
+                                                                 (first (third response)))))
+                                     0))
+                status)))))
+
+(deftest a-cancel-reaches-the-running-tool
+  ;; 0.10.0 (mcp-protocol#25)
+  (multiple-value-bind (text status) (%cancelable-call (lambda (a b) (declare (ignore b)) a))
+    (ok (equal "cancelled" text))
+    (ok (eql 202 status)))
+  (ok (equal "done" (%cancelable-call (lambda (a b) (declare (ignore a)) b)))
+      "another session cannot cancel it")
+  (ok (equal "done" (%cancelable-call (constantly nil))) "nor a request without a session")
+  (ok (equal "done" (%cancelable-call (lambda (a b) (declare (ignore b)) a) :cancel-id 8))))
+
 (deftest requests-without-a-session-share-nothing
   (let* ((server (%memo-server))
          (app (%session-app server)))

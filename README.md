@@ -117,6 +117,12 @@ A tool of a 2026-07-28 server may mark a parameter with `x-mcp-header` in its `i
 - A client that goes away does not stop the handler; what it sends then is dropped.
 - `make-mcp-app` does this with `:stream t`. It is off by default there: the app then returns a function, and the handler runs when the server calls it, after your code around the app has returned. Special variables you bind around `(funcall app env)` are not bound in the handler, and a caller that reads the list body must call the function. Without it all events come with the response.
 
+## Server: cancelled requests (0.10.0)
+
+- `notifications/cancelled` cancels the token of the running request with that id (`mcp-protocol:mcp-request-cancelled-p`, `check-mcp-cancelled`, `*mcp-cancel-token*`; mcp-protocol 0.12.0).
+- Only within one `Mcp-Session-Id`. A request without a session cannot be cancelled this way: two clients may use the same id.
+- A client that hangs up does not cancel its request yet.
+
 ## Server: caller authentication (0.7.0)
 
 - `:authenticate` on `make-mcp-app` / `mcp-serve`: a function of the Clack env → a principal, or NIL → **401** with `WWW-Authenticate: Bearer`. Checked after the Host / Origin guard, before the session and the body. Without it every caller is anonymous.

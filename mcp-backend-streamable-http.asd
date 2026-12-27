@@ -1,11 +1,11 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.9.1"
+  :version "0.10.0"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / SSE read as it arrives): caller headers, the server's notifications and requests routed to the client while a stream is open, the GET stream (OPEN-SERVER-STREAM), legacy HTTP+SSE (2024-11-05) servers spoken after a probe"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on (
                ;; 0.9.0 (#34, #35): MODERN-PROTOCOL-VERSION-P.
-               (:version "mcp-protocol" "0.10.0")
+               (:version "mcp-protocol" "0.12.0")
                ;; 0.8.0 (#11): the reader thread of a GET stream.
                (:version "concurrency-protocol" "0.2.0")
                "secrets-protocol"

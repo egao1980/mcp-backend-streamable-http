@@ -79,8 +79,8 @@ POSTed there: the caller's headers would go with it."))
 ;;; 0.9.0 (#39): what fails out of the caller's sight is logged (log-protocol,
 ;;; logger MCP-BACKEND-STREAMABLE-HTTP): server faults at :ERROR; dropped messages
 ;;; and failed deliveries at :WARN; refusals and a stream's end at :INFO. Never a
-;;; token, a principal, params or a session id. One telemetry span per method the
-;;; server runs and per call the client makes.
+;;; token, a principal, params or a session id. The spans of the methods are
+;;; mcp-protocol's (0.12.0).
 
 (defun %condition-text (condition)
   (format nil "~a: ~a" (type-of condition) condition))
@@ -89,31 +89,6 @@ POSTed there: the caller's headers would go with it."))
   "What a log line says of an error an application's function signalled. Its text
 can hold the arguments or the content of the request (0.9.1, #43)."
   (princ-to-string (type-of condition)))
-
-(defmacro %with-method-span ((method params kind id) &body body)
-  "BODY in the span of one MCP method. A span keeps the type of an error and not its
-text (0.9.1, #43); that holds for the spans opened within BODY as well."
-  `(let ((telemetry-protocol:*record-exception-messages* nil))
-     (telemetry-protocol:with-span ((%span-name ,method ,params)
-                                    :kind ,kind
-                                    :attributes (%span-attributes ,method ,params ,id))
-       ,@body)))
-
-(defun %call-tool-name (method params)
-  "The tool a tools/call names, or NIL."
-  (and (string= method "tools/call") (%param-string params "name")))
-
-(defun %span-name (method params)
-  (format nil "~a~@[ ~a~]" method (%call-tool-name method params)))
-
-(defun %span-attributes (method params id)
-  "Names from OpenTelemetry's MCP conventions."
-  (let ((tool (%call-tool-name method params))
-        (version (%body-version params)))
-    `("mcp.method.name" ,method
-      ,@(when id `("jsonrpc.request.id" ,(princ-to-string id)))
-      ,@(when version `("mcp.protocol.version" ,version))
-      ,@(when tool `(,telemetry-protocol:+gen-ai-tool-name+ ,tool)))))
 
 (defun %wants-sse (env)
   (let ((accept (or (getf env :accept) (http-server-protocol:request-header env "accept") "")))
@@ -492,19 +467,6 @@ of ENV closes its connection meanwhile and the HTTP server can tell."
         (unwind-protect (funcall thunk)
           (%end-watch watch)))))
 
-(defun %dispatch (server method params id)
-  "MCP-PROTOCOL:DISPATCH-MCP-METHOD in a span. A tool's own error is a result
-(isError), not a condition: it is logged by the tool's name."
-  (%with-method-span (method params :server id)
-                     (let ((result (mcp-protocol:dispatch-mcp-method server method params)))
-                       (when (and (string= method "tools/call") (eq t (mcp-protocol:param result "isError")))
-                         (telemetry-protocol:set-span-attribute
-                          telemetry-protocol:*telemetry-backend* telemetry-protocol:*current-span*
-                          telemetry-protocol:+error-type+ "tool_error")
-                         (log-protocol:warn "tool answered with an error"
-                                            :tool (%call-tool-name method params) :id id))
-                       result)))
-
 (defun %run-method (server env method params id id-present &optional responder)
   "Dispatch METHOD → (values RESPONSE OK-P). RESPONSE is NIL when it went out
 through RESPONDER, event by event."
@@ -527,7 +489,7 @@ through RESPONDER, event by event."
                                              note-method note-params))))))
               (rpc-protocol:encode-response
                (let ((mcp-protocol:*mcp-request-id* (and id-present id))) ; 0.10.0: for notifications/cancelled
-                 (flet ((run () (%dispatch server method params id)))
+                 (flet ((run () (mcp-protocol:dispatch-mcp-method server method params)))
                    (if cancel
                        (%call-watched env
                                       (lambda ()
@@ -1085,13 +1047,21 @@ backend streams (:WANT-STREAM T), and the caller closes it."
     result))
 
 (defun %post (transport method params &key timeout id notify)
-  (%with-method-span (method params :client id)
-                     (let ((result (if (eq :sse (%transport-kind transport))
-                                       (%legacy-send transport method params :timeout timeout :id id :notify notify)
-                                       (%streamable-send transport method params :timeout timeout :id id :notify notify))))
-                       (if (and (string= method "tools/list") (%modern-params-p params))
-                           (%take-tool-marks transport result)
-                           result))))
+  "Send METHOD. → its result. A connection that fails or runs into TIMEOUT is an
+RPC-TRANSPORT-ERROR or RPC-TIMEOUT, as on the other transports (0.12.0)."
+  (flet ((fail (type condition)
+           (error type :message (format nil "~a: ~a" method condition)
+                       :code rpc-protocol:+internal-error+)))
+    (handler-case
+        (let ((result (if (eq :sse (%transport-kind transport))
+                          (%legacy-send transport method params :timeout timeout :id id :notify notify)
+                          (%streamable-send transport method params :timeout timeout :id id :notify notify))))
+          (if (and (string= method "tools/list") (%modern-params-p params))
+              (%take-tool-marks transport result)
+              result))
+      (http-protocol:http-timeout-error (c) (fail 'rpc-protocol:rpc-timeout c))
+      ((or http-protocol:http-connection-error http-protocol:http-tls-error) (c)
+        (fail 'rpc-protocol:rpc-transport-error c)))))
 
 (defun %error-message (text content-type)
   "The JSON-RPC error message in TEXT, a non-2xx answer's body, or NIL. Only a
@@ -1559,6 +1529,8 @@ and its reader, when there is one. A no-op the second time."
                                              protocol-version
                                              roots sampling-handler elicitation-handler
                                              log-handler progress-handler
+                                             log-level
+                                             trace-context
                                              on-tools-changed notification-hook)
   (let ((client (make-instance 'mcp-protocol:mcp-client
                                :era era
@@ -1571,6 +1543,8 @@ and its reader, when there is one. A no-op the second time."
                                :sampling-handler sampling-handler
                                :elicitation-handler elicitation-handler
                                :log-handler log-handler
+                               :log-level log-level
+                               :trace-context trace-context
                                :progress-handler progress-handler
                                :on-tools-changed on-tools-changed
                                :notification-hook notification-hook)))

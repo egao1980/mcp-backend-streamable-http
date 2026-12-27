@@ -125,13 +125,13 @@
 (defstruct %claims subject)
 
 (defun %claims-app (&rest keys)
-  "An app whose :AUTHENTICATE builds a fresh %CLAIMS per request."
+  "An app whose :AUTHENTICATE builds a fresh %CLAIMS per request; KEYS win."
   (apply #'mcp-backend-streamable-http:make-mcp-app (%whoami-server)
-         :authenticate (lambda (env)
-                         (let ((user (gethash "authorization" (getf env :headers))))
-                           (and user (make-%claims :subject user))))
-         :session-id-function (%counter-ids)
-         keys))
+         (append keys
+                 (list :authenticate (lambda (env)
+                                       (let ((user (gethash "authorization" (getf env :headers))))
+                                         (and user (make-%claims :subject user))))
+                       :session-id-function (%counter-ids)))))
 
 (defun %claims-statuses (app)
   "Statuses of: ann opens; ann, then bob, call and DELETE in ann's session."
@@ -150,6 +150,35 @@
                                                     (%claims-subject caller)))))))
   (ok (equal '(200 404 404 404 404) (%claims-statuses (%claims-app)))
       "the default is EQUAL: fresh objects never match"))
+
+;;; #48: the README's recipe for a claims table. A claim that is missing for
+;;; both callers must not make them the same.
+
+(defun %same-subject-p (opener caller)
+  "SAME-SUBJECT-P of the README, word for word."
+  (flet ((same (claim)
+           (let ((value (gethash claim opener)))
+             (and (stringp value)
+                  (string/= value "")
+                  (equal value (gethash claim caller))))))
+    (and (same "iss") (same "sub"))))
+
+(deftest-parametrize readme-recipe-needs-issuer-and-subject
+    ((subject-claim issuer statuses)
+     :ids ("both" "no-subject" "no-issuer" "empty-issuer")
+     ("sub" "https://issuer.example" '(200 200 404 404 204))
+     ("client_id" "https://issuer.example" '(200 404 404 404 404))
+     ("sub" nil '(200 404 404 404 404))
+     ("sub" "" '(200 404 404 404 404)))
+  (ok (equal statuses
+             (%claims-statuses
+              (%claims-app
+               :principal-test #'%same-subject-p
+               :authenticate (lambda (env)
+                               (mcp-protocol:json-object
+                                "iss" issuer
+                                subject-claim (gethash "authorization"
+                                                       (getf env :headers)))))))))
 
 (deftest principal-test-that-signals-refuses
   (ok (equal '(200 404 404 404 404)

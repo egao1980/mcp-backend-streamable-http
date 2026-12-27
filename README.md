@@ -131,7 +131,7 @@ A tool of a 2026-07-28 server may mark a parameter with `x-mcp-header` in its `i
 - `:authenticate` on `make-mcp-app` / `mcp-serve`: a function of the Clack env → a principal, or NIL → **401** with `WWW-Authenticate: Bearer`. Checked after the Host / Origin guard, before the session and the body. Without it every caller is anonymous.
 - Handlers (tools, resources, prompts) read the principal as `rpc-protocol:*rpc-principal*` (rpc-protocol 0.3.0, as in rpc-backend-http and a2a-protocol). Never take it from the request payload.
 - A session serves only the principal that opened it; another principal with that `Mcp-Session-Id` gets **404**, as for an unknown id.
-- `:principal-test` (0.9.0, default `equal`): a function of the opener's and the caller's principal, true when they are the same. Strings, keywords and numbers need none; an `:authenticate` that builds a fresh object per request (a claims table, a struct) does, or every call after `initialize` gets 404. An error in it refuses the caller.
+- `:principal-test` (0.9.0, default `equal`): a function of the opener's and the caller's principal, true when they are the same. Strings, keywords and numbers need none; an `:authenticate` that builds a fresh object per request (a claims table, a struct) does, or every call after `initialize` gets 404. An error in it refuses the caller. Compare what identifies the caller for good (issuer and subject, not a display name), and return NIL when it is missing: `(equal (gethash "sub" a) (gethash "sub" b))` is true for two callers without a `sub`, who then share sessions (#48).
 - `(bearer-authenticator tokens)`: the stock function. TOKENS is an alist or hash table of token string → principal (non-NIL; an empty token or a NIL principal is a `type-error`), copied when called. `Authorization: Bearer <token>` (scheme in any case); every token is compared, each with `secrets-protocol:constant-time-equal`.
 - Paths outside the MCP app (`/health` and the like) are the caller's own routing.
 
@@ -140,11 +140,16 @@ A tool of a 2026-07-28 server may mark a parameter with `x-mcp-header` in its `i
                                :allowed-hosts '("mcp.lan")
                                :authenticate (mcp-backend-streamable-http:bearer-authenticator
                                               '(("tok-mac" . "mac") ("tok-win" . "win"))))
-;; a fresh claims table per request: compare the subject
+;; a fresh claims table per request: compare issuer and subject, refuse when one is missing
+(defun same-subject-p (opener caller)
+  (flet ((same (claim)
+           (let ((value (gethash claim opener)))
+             (and (stringp value)
+                  (string/= value "")
+                  (equal value (gethash claim caller))))))
+    (and (same "iss") (same "sub"))))
 (mcp-backend-streamable-http:make-mcp-app
- server :authenticate #'verify-jwt
-        :principal-test (lambda (opener caller)
-                          (equal (gethash "sub" opener) (gethash "sub" caller))))
+ server :authenticate #'verify-jwt :principal-test #'same-subject-p)
 ;; in a tool handler:
 (lambda (args) (declare (ignore args)) (format nil "hello ~a" rpc-protocol:*rpc-principal*))
 ```

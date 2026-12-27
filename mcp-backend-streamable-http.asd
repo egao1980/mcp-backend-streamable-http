@@ -1,5 +1,5 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.10.0"
+  :version "0.11.0"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / SSE read as it arrives): caller headers, the server's notifications and requests routed to the client while a stream is open, the GET stream (OPEN-SERVER-STREAM), legacy HTTP+SSE (2024-11-05) servers spoken after a probe"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -12,7 +12,7 @@
                "rpc-backend-http"
                ;; 0.8.0 (#11): RPC-TIMEOUT, RPC-TRANSPORT-ERROR, BACKEND-RPC-CLOSE.
                (:version "rpc-protocol" "0.4.0")
-               (:version "http-server-backend-async" "0.1.0")
+               (:version "http-server-backend-async" "0.5.0")
                ;; 0.5.1 (#20): the shared request checks and reply reading.
                (:version "rpc-protocol-json" "0.2.0")
                ;; 0.5.1 (#20): the shared Host / Origin guard.
@@ -23,7 +23,7 @@
                (:version "http-protocol" "0.15.1")
                ;; 0.8.0 (#11): *EVENT-BACKEND* carried into the reader thread.
                "event-protocol"
-               (:version "http-server-protocol" "0.15.0") "babel"
+               (:version "http-server-protocol" "0.16.0") "babel"
                ;; 0.8.1 (#30): the endpoint's origin (http-protocol already loads it).
                "quri"
                ;; 0.9.0 (#34): Mcp-Name in Base64.
@@ -44,7 +44,7 @@
                "http-backend-async"
                "event-protocol"
                "event-backend-libuv"
-               (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
+               (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2") "io-socket")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -59,7 +59,8 @@
                (:file "serve-test")
                (:file "stream-test")
                ;; 0.9.0 (#41)
-               (:file "param-header-test"))
+               (:file "param-header-test")
+               (:file "hangup-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

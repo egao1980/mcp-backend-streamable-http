@@ -114,14 +114,17 @@ A tool of a 2026-07-28 server may mark a parameter with `x-mcp-header` in its `i
 
 - `mcp-serve` sends a notification the moment the handler does, when the client accepts `text/event-stream` and the HTTP server can stream (`:clack.streaming` in the env; http-server-backend-async, Hunchentoot, Woo). The first one opens the 200, the response closes it. A request without notifications is answered as before, with its own status.
 - SSE answers carry `X-Accel-Buffering: no`, so nginx passes events on.
-- A client that goes away does not stop the handler; what it sends then is dropped.
+- What the handler sends after the client went away is dropped. Whether the request is cancelled too: next section.
 - `make-mcp-app` does this with `:stream t`. It is off by default there: the app then returns a function, and the handler runs when the server calls it, after your code around the app has returned. Special variables you bind around `(funcall app env)` are not bound in the handler, and a caller that reads the list body must call the function. Without it all events come with the response.
 
 ## Server: cancelled requests (0.10.0)
 
 - `notifications/cancelled` cancels the token of the running request with that id (`mcp-protocol:mcp-request-cancelled-p`, `check-mcp-cancelled`, `*mcp-cancel-token*`; mcp-protocol 0.12.0).
 - Only within one `Mcp-Session-Id`. A request without a session cannot be cancelled this way: two clients may use the same id.
-- A client that hangs up does not cancel its request yet.
+- **A client that hangs up (0.11.0, #46)** follows the request's protocol version:
+  - 2026-07-28: the connection's end cancels the request ("The server MUST treat a client disconnect as cancellation of that request"). Seen within 0.2 s on http-server-backend-async 0.5.0; on other HTTP servers when a notification cannot be sent. Nothing more is sent for it.
+  - 2025-11-25: it does not ("Disconnection SHOULD NOT be interpreted as the client cancelling its request"); the client sends `notifications/cancelled`.
+  - Cancelling is cooperative: a tool that never looks at its token runs to its end.
 
 ## Server: caller authentication (0.7.0)
 

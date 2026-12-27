@@ -356,18 +356,22 @@ stays on the server (0.5.0, #17)."
 
 ;;; 0.9.0 (#38): the event stream of one answer. With a RESPONDER (Clack's delayed
 ;;; response) the first notification sends the 200 and each one goes out as it is
-;;; sent; without one they are kept for the list body. A client that went away does
-;;; not stop the method: what it sends then is dropped.
+;;; sent; without one they are kept for the list body. What the method sends after
+;;; the client went away is dropped; whether that also cancels the request depends on
+;;; the protocol version (below, #46).
 
 (defparameter +sse-headers+
   '(:content-type "text/event-stream; charset=utf-8"
     :cache-control "no-cache"
     :x-accel-buffering "no"))
 
-(defstruct (%event-stream (:conc-name %events-) (:constructor %make-event-stream (responder)))
+(defstruct (%event-stream (:conc-name %events-)
+                          (:constructor %make-event-stream (responder &optional on-lost)))
   responder
+  (on-lost nil)                         ; called once a notification cannot be sent
   (writer nil)                          ; the open streamed body
   (closed nil)                          ; the answer is complete, or the client gone
+  (cancelled nil)                       ; no message may follow (2026-07-28)
   (kept '())                            ; newest first, without a responder
   ;; A tool's worker thread may notify too.
   (lock (concurrency-protocol:make-lock :name "mcp-http-answer")))
@@ -387,10 +391,15 @@ the lock held."
 
 (defun %send-event (events data)
   "The notification DATA (encoded) of a running method."
-  (concurrency-protocol:with-lock ((%events-lock events))
-    (cond ((%events-closed events) nil)
-          ((%events-responder events) (%write-event events data))
-          (t (push data (%events-kept events))))))
+  (when (concurrency-protocol:with-lock ((%events-lock events))
+          (cond ((or (%events-closed events) (%events-cancelled events)) nil)
+                ((%events-responder events)
+                 (%write-event events data)
+                 (%events-closed events))
+                (t (push data (%events-kept events)) nil)))
+    ;; Outside the lock: a cancel runs the tool's own ON-CANCEL functions.
+    (when (%events-on-lost events)
+      (funcall (%events-on-lost events)))))
 
 (defun %sse-answer (messages)
   (list 200 +sse-headers+ (mapcar #'%sse-event messages)))
@@ -401,7 +410,7 @@ it: then the second value is the Clack response, NIL when it is already sent."
   (concurrency-protocol:with-lock ((%events-lock events))
     (let ((open (or (%events-writer events) (%events-closed events)))
           (kept (%events-kept events)))
-      (when (and open (not (%events-closed events)))
+      (when (and open (not (%events-closed events)) (not (%events-cancelled events)))
         (%write-event events message))
       (setf (%events-closed events) t)
       (when (%events-writer events)
@@ -409,6 +418,66 @@ it: then the second value is the Clack response, NIL when it is already sent."
         (ignore-errors (funcall (%events-writer events) "" :close t)))
       (values (or open kept)
               (and (not open) kept (%sse-answer (reverse (cons message kept))))))))
+
+;;; 0.11.0 (#46): a client that hangs up. 2026-07-28 (Streamable HTTP, Cancellation):
+;;; closing the response stream MUST be treated as cancellation of that request.
+;;; 2025-11-25 and older (Transports): a disconnection SHOULD NOT be interpreted as
+;;; the client cancelling its request, so those are never watched. One thread asks
+;;; the HTTP server about every watched request; it ends when there is none left.
+
+(defparameter +hang-up-interval+ 0.2
+  "Seconds between two looks at the connections of running requests.")
+
+(defstruct (%watch (:constructor %make-watch (env on-hang-up)))
+  "A running request whose client may hang up."
+  env on-hang-up)
+
+(defvar *%watches* '() "The %WATCHes of every running request; under *%WATCH-LOCK*.")
+(defvar *%watching* nil "True while the watcher thread runs; under *%WATCH-LOCK*.")
+(defvar *%watch-lock* (concurrency-protocol:make-lock :name "mcp-http-hang-up"))
+
+(defun %running-watches ()
+  "A list of the watches, or NIL when the watcher thread has to end."
+  (concurrency-protocol:with-lock (*%watch-lock*)
+    (or (copy-list *%watches*)
+        (setf *%watching* nil))))
+
+(defun %look-for-hang-ups ()
+  "The watcher thread."
+  (loop
+    (sleep +hang-up-interval+)
+    (let ((watches (%running-watches)))
+      (unless watches (return))
+      (dolist (watch watches)
+        (handler-case
+            (when (and (http-server-protocol:request-peer-closed-p (%watch-env watch))
+                       (%end-watch watch))
+              (funcall (%watch-on-hang-up watch)))
+          (error (c)
+            (log-protocol:log-error "cancelling a request failed"
+                                    :condition (%condition-type c))))))))
+
+(defun %end-watch (watch)
+  "Forget WATCH. → true when it was still there."
+  (concurrency-protocol:with-lock (*%watch-lock*)
+    (when (member watch *%watches*)
+      (setf *%watches* (delete watch *%watches*))
+      t)))
+
+(defun %call-watched (env on-hang-up thunk)
+  "THUNK's values. ON-HANG-UP is called once, in the watcher thread, when the client
+of ENV closes its connection meanwhile and the HTTP server can tell."
+  (if (not (nth-value 1 (http-server-protocol:request-peer-closed-p env)))
+      (funcall thunk)
+      (let ((watch (%make-watch env on-hang-up)))
+        (concurrency-protocol:with-lock (*%watch-lock*)
+          (push watch *%watches*)
+          (unless *%watching*
+            (concurrency-protocol:make-thread #'%look-for-hang-ups
+                                              :name "mcp-http hang-up watcher")
+            (setf *%watching* t)))
+        (unwind-protect (funcall thunk)
+          (%end-watch watch)))))
 
 (defun %dispatch (server method params id)
   "MCP-PROTOCOL:DISPATCH-MCP-METHOD in a span. A tool's own error is a result
@@ -427,7 +496,15 @@ it: then the second value is the Clack response, NIL when it is already sent."
   "Dispatch METHOD → (values RESPONSE OK-P). RESPONSE is NIL when it went out
 through RESPONDER, event by event."
   (let* ((sse (and id-present (%wants-sse env)))
-         (events (and sse (%make-event-stream responder))))
+         (session mcp-protocol:*mcp-session*)
+         (cancel (and id-present
+                      (%modern-request-p env method params)
+                      (lambda ()
+                        (let ((mcp-protocol:*mcp-session* session))
+                          (mcp-protocol:mcp-cancel
+                           server :request-id id
+                           :reason "the client closed the connection")))))
+         (events (and sse (%make-event-stream responder cancel))))
     (multiple-value-bind (message error-code)
         (handler-case
             (let ((mcp-protocol:*mcp-notifier*
@@ -437,7 +514,17 @@ through RESPONDER, event by event."
                                              note-method note-params))))))
               (rpc-protocol:encode-response
                (let ((mcp-protocol:*mcp-request-id* (and id-present id))) ; 0.10.0: for notifications/cancelled
-                 (%dispatch server method params id)) :id id))
+                 (flet ((run () (%dispatch server method params id)))
+                   (if cancel
+                       (%call-watched env
+                                      (lambda ()
+                                        (log-protocol:info "client hung up, request cancelled"
+                                                           :method method :id id)
+                                        (when events (setf (%events-cancelled events) t))
+                                        (funcall cancel))
+                                      #'run)
+                       (run))))
+               :id id))
           (error (c)
             (unless (typep c '(or mcp-protocol:mcp-error rpc-protocol:rpc-error))
               (log-protocol:log-error "method failed" :method method :id id

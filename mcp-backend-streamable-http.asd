@@ -1,11 +1,11 @@
 (defsystem "mcp-backend-streamable-http"
-  :version "0.11.1"
+  :version "0.12.0"
   :description "Streamable HTTP transport backend for mcp-protocol (POST JSON / SSE read as it arrives): caller headers, the server's notifications and requests routed to the client while a stream is open, the GET stream (OPEN-SERVER-STREAM), legacy HTTP+SSE (2024-11-05) servers spoken after a probe"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on (
                ;; 0.9.0 (#34, #35): MODERN-PROTOCOL-VERSION-P.
-               (:version "mcp-protocol" "0.12.0")
+               (:version "mcp-protocol" "0.13.0")
                ;; 0.8.0 (#11): the reader thread of a GET stream.
                (:version "concurrency-protocol" "0.2.0")
                "secrets-protocol"
@@ -29,8 +29,7 @@
                ;; 0.9.0 (#34): Mcp-Name in Base64.
                (:version "encoding-protocol" "0.3.0")
                ;; 0.9.0 (#39)
-               (:version "log-protocol" "0.3.0")
-               (:version "telemetry-protocol" "0.6.0"))
+               (:version "log-protocol" "0.3.0"))
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"
@@ -44,7 +43,7 @@
                "http-backend-async"
                "event-protocol"
                "event-backend-libuv"
-               (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2") "io-socket")
+               (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2") (:version "telemetry-protocol" "0.6.0") "io-socket")
   :pathname "tests"
   :serial t
   :components ((:file "package")

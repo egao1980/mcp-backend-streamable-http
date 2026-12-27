@@ -294,7 +294,8 @@ function → the POST request URIs seen, oldest first."
   (multiple-value-bind (app posts) (%legacy-sse-app (%busy-server))
     (with-http-app (url app)
       (let* ((seen '())
-             (client (%legacy-connect url :notification-hook
+             (client (%legacy-connect url :log-level "debug"
+                                          :notification-hook
                                       (lambda (c method params)
                                         (declare (ignore c params))
                                         (push method seen)))))

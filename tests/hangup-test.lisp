@@ -99,10 +99,39 @@ pushes what ended it on (car RESULTS).  PROGRESS: notifications as it goes."
                           :url (format nil "http://127.0.0.1:~d/"
                                        (http-server-protocol:server-port http))
                           :era :modern)))
-             (ok (signals (mcp-protocol:call-tool client "work" nil :timeout 0.4) 'error))
+             (ok (signals (mcp-protocol:call-tool client "work" nil :timeout 0.4)
+                          'mcp-protocol:mcp-timeout)
+                 "0.12.0 (mcp-protocol#44)")
              (%wait-until 4 (lambda () (rest (car results))))
              (ok (eq :cancelled (first (car results))))))
       (http-server-protocol:stop http))))
+
+(deftest a-refused-connection-is-a-transport-error
+  ;; 0.12.0: the era stays open, so the next try asks for both (mcp-protocol#49)
+  (with-async-client ()
+    (let ((client (%connect :url "http://127.0.0.1:1/" :log-level "info" :trace-context t)))
+      (let ((c (handler-case (mcp-protocol:mcp-initialize client)
+                 (mcp-protocol:mcp-error (c) c))))
+        (ok (typep c 'mcp-protocol:mcp-error)))
+      (ok (signals (rpc-protocol:rpc-call "ping" (%obj) :transport
+                                          (mcp-protocol:mcp-client-transport client))
+                   'rpc-protocol:rpc-transport-error))
+      (ok (eq :unknown (mcp-protocol:mcp-client-era client)))
+      (ok (equal "info" (mcp-protocol:mcp-client-log-level client)))
+      (ok (eq t (mcp-protocol:mcp-client-trace-context client))))))
+
+(deftest one-span-on-each-side-of-a-call
+  ;; 0.12.0: mcp-protocol opens them
+  (let ((backend (telemetry-protocol:make-recording-telemetry-backend)))
+    (with-http-app (url (mcp-backend-streamable-http:make-mcp-app (%busy-server)))
+      (let ((client (%connect :url url :era :modern))
+            (telemetry-protocol:*telemetry-backend* backend))
+        (mcp-protocol:call-tool client "busy" nil)))
+    (ok (eql 1 (count-if (lambda (span)
+                           (and (eq :client (telemetry-protocol:telemetry-span-kind span))
+                                (equal "tools/call busy"
+                                       (telemetry-protocol:telemetry-span-name span))))
+                         (telemetry-protocol:recorded-spans backend))))))
 
 (deftest a-failed-notification-cancels-a-modern-request
   ;; a server that cannot say whether the client is there: the write tells

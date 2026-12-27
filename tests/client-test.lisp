@@ -80,7 +80,7 @@
 (defun %connect (&rest keys)
   (apply #'mcp-protocol:backend-mcp-connect
          (mcp-backend-streamable-http:make-streamable-http-mcp-backend)
-         :url "http://mcp.test/mcp" keys))
+         (append keys (list :url "http://mcp.test/mcp"))))
 
 (defun %request-header (request name)
   (cdr (assoc (string-downcase name) (getf request :headers) :test #'string=)))

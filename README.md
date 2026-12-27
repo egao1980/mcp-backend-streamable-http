@@ -38,7 +38,7 @@ Server MUST-gaps:
 ## Client (0.4.0)
 
 - `:headers` (alist or hash table of strings, e.g. `(("Authorization" . "Bearer …"))`) go on every POST after the MCP headers. A header that names an MCP header (`Content-Type`, `Accept`, `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Session-Id`) is dropped.
-- In an SSE response, the server's notifications go to the client's handlers (mcp-protocol 0.4.0 `mcp-client-handle-notification`: list_changed, log, progress, the notification hook), in order, before the call returns. The server's requests (ping, `roots/list`, sampling, elicitation) go to `mcp-client-handle-request`, and the answer is POSTed back. `backend-mcp-connect` takes the client's `:roots :sampling-handler :elicitation-handler :log-handler :progress-handler :on-tools-changed :notification-hook`. Since 0.8.0 the stream is read as it arrives (below).
+- In an SSE response, the server's notifications go to the client's handlers (mcp-protocol 0.4.0 `mcp-client-handle-notification`: list_changed, log, progress, the notification hook), in order, before the call returns. The server's requests (ping, `roots/list`, sampling, elicitation) go to `mcp-client-handle-request`, and the answer is POSTed back. `backend-mcp-connect` takes the client's `:roots :sampling-handler :elicitation-handler :log-handler :log-level :trace-context :progress-handler :on-tools-changed :notification-hook`. Since 0.8.0 the stream is read as it arrives (below).
 - `mcp-transport-unsupported` (an `mcp-error`; readers `-url`, `-transport` → `:sse`, `-status`) before the first successful response: HTTP 405 to the POST and no `endpoint` event on the GET probe, or an `endpoint` event in a 2xx POST answer. Since 0.8.0 a legacy server with an `endpoint` event is spoken (below).
 
 ```lisp
@@ -161,12 +161,16 @@ Log lines go to log-protocol, logger `MCP-BACKEND-STREAMABLE-HTTP`:
 | Level | What |
 |---|---|
 | error | a method or a client-side request handler failed with a host error (the caller sees "internal error"); a principal test failed |
-| warn | a session refused because the caller's principal does not match (once per app, 0.11.1); a tool answered `isError`; `initialize` opened no session (`:max-sessions`); client: a notification handler failed, an event was not JSON, an answer to a server request did not arrive, the stream reader failed |
+| warn | a session refused because the caller's principal does not match (once per app, 0.11.1); `initialize` opened no session (`:max-sessions`); client: a notification handler failed, an event was not JSON, an answer to a server request did not arrive, the stream reader failed |
 | info | request refused (401, 404 session), a client left a streamed answer, a server stream ended, a DELETE failed |
 
 Lines never carry tokens, principals, session ids or params. An error from a function of the application (a method's handler, a principal test, a client-side handler) is logged by its type: its text can hold the arguments (0.9.1, #43). To see the text, log it in the handler. Connection errors are logged with their text.
 
-telemetry-protocol spans: one per method the server runs (`:server`) and per message the client sends (`:client`), named `tools/call add` or `tools/list`, with `mcp.method.name`, `jsonrpc.request.id`, `mcp.protocol.version`, `gen_ai.tool.name`. A tool's `isError` sets `error.type` = `tool_error`. A failed method's span has `exception.type` and no `exception.message`; so have the spans your handler opens, unless it binds `telemetry-protocol:*record-exception-messages*` to T.
+telemetry-protocol spans, and the log line of a tool that fails, come from mcp-protocol 0.13.0 (see its README): one `:server` span per method, one `:client` span per message.
+
+## Failed connections and timeouts (0.12.0)
+
+A call that runs into its `:timeout` signals `rpc-protocol:rpc-timeout`, which an MCP client turns into `mcp-protocol:mcp-timeout`. A refused or broken connection, or a TLS failure, is an `rpc-protocol:rpc-transport-error`, so an `mcp-protocol:mcp-error` from the client. Both were raw http-protocol conditions.
 
 ## License
 

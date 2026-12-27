@@ -187,6 +187,65 @@
                                              (declare (ignore opener caller))
                                              (error "cannot compare")))))))
 
+;;; #49: a session that exists but has another principal is warned of, once per app.
+
+(defparameter +mismatch+ "principal does not match")
+
+(deftest a-principal-mismatch-is-warned-of-once-per-app
+  (with-log-text (text)
+    (let* ((app (%claims-app :session-id-function (constantly "s-secret")))
+           (refused (flet ((call (user session)
+                             (funcall app (%auth-env user :session session
+                                                          :body (%whoami-body)))))
+                      (funcall app (%auth-env "tok-ann" :body (%initialize-body 1)))
+                      (ok (equal '(404 (:content-type "text/plain")
+                                   ("unknown or expired session"))
+                                 (call "tok-ann" "s-other")))
+                      (ng (search +mismatch+ (text)) "not for an unknown id")
+                      (list (call "tok-ann" "s-secret") (call "tok-bob" "s-secret")))))
+      (dolist (answer refused)
+        (ok (equal '(404 (:content-type "text/plain") ("unknown or expired session")) answer)
+            "the same answer as for an unknown id"))
+      (let ((log (text)))
+        (ok (eql 1 (%count-of +mismatch+ log)) log)
+        (dolist (part '("WARN" ":PRINCIPAL-TEST" "EQUAL" "may"))
+          (ok (search part log) part))
+        (dolist (secret '("tok-ann" "tok-bob" "s-secret" "CLAIMS"))
+          (ng (search secret log) secret))))
+    (%claims-statuses (%claims-app))
+    (ok (eql 2 (%count-of +mismatch+ (text))) "another app warns for itself")))
+
+(deftest no-mismatch-warning-without-a-mismatch
+  (with-log-text (text)
+    (let ((app (%claims-app :principal-test (lambda (a b)
+                                              (equal (%claims-subject a) (%claims-subject b))))))
+      (funcall app (%auth-env "ann" :body (%initialize-body 1)))
+      (funcall app (%auth-env "ann" :session "s-1" :body (%whoami-body))))
+    (%claims-statuses (%claims-app :principal-test (lambda (a b)
+                                                     (declare (ignore a b))
+                                                     (error "cannot compare"))))
+    (ng (search +mismatch+ (text)) "a test that fails has its own line")))
+
+(deftest a-principal-mismatch-in-many-threads-is-warned-of-once
+  (with-log-text (text)
+    (let ((app (%claims-app))
+          (backend log-protocol:*log-backend*)
+          (gate (concurrency-protocol:make-semaphore)))
+      (funcall app (%auth-env "ann" :body (%initialize-body 1)))
+      (flet ((call ()
+               (let ((log-protocol:*log-backend* backend)
+                     (log-protocol:*log-level* :warn)
+                     (log-protocol:*log-async* nil))
+                 (concurrency-protocol:wait-on-semaphore gate)
+                 (loop repeat 20
+                       collect (first (funcall app (%auth-env "ann" :session "s-1"
+                                                                    :body (%whoami-body))))))))
+        (let ((threads (loop repeat 16 collect (concurrency-protocol:make-thread #'call))))
+          (concurrency-protocol:signal-semaphore gate :count 16)
+          (ok (every (lambda (status) (eql 404 status))
+                     (mapcan #'concurrency-protocol:join-thread threads)))))
+      (ok (eql 1 (%count-of +mismatch+ (text)))))))
+
 (deftest principal-test-never-sees-an-anonymous-caller
   (let ((app (mcp-backend-streamable-http:make-mcp-app
               (%whoami-server)

@@ -160,6 +160,8 @@ refuses as a request."
   id-function
   timeout
   principal-test
+  ;; true once a principal mismatch was logged; under LOCK
+  mismatch-logged
   (table (make-hash-table :test 'equal))
   (lock (concurrency-protocol:make-lock :name "mcp-http-sessions")))
 
@@ -184,16 +186,27 @@ refuses as a request."
     (dolist (id expired)
       (mcp-protocol:end-mcp-session server id))))
 
+(defun %warn-of-mismatch (sessions)
+  "Once per app: a live session was refused for its principal (#49).  The client's
+404 does not say so; the line names nobody."
+  (when (concurrency-protocol:with-lock ((%sessions-lock sessions))
+          (unless (%sessions-mismatch-logged sessions)
+            (setf (%sessions-mismatch-logged sessions) t)))
+    (log-protocol:warn
+     "session refused: the caller's principal does not match the one that opened it. This may be another caller. If callers lose their own sessions, :AUTHENTICATE may build a fresh object per request, which the default EQUAL does not match: pass :PRINCIPAL-TEST. Logged once per app.")))
+
 (defun %same-principal-p (sessions opener caller)
   "True when CALLER may use OPENER's session: :PRINCIPAL-TEST says so. An error in
 the test, or a principal on one side only, refuses. Two anonymous callers (no
 :AUTHENTICATE) are the same."
   (if (and opener caller)
-      (handler-case (funcall (%sessions-principal-test sessions) opener caller)
-        (error (c)
-          (log-protocol:log-error "principal test failed, caller refused"
-                                  :condition (%condition-type c))
-          nil))
+      (or (handler-case (funcall (%sessions-principal-test sessions) opener caller)
+            (error (c)
+              (log-protocol:log-error "principal test failed, caller refused"
+                                      :condition (%condition-type c))
+              (return-from %same-principal-p nil)))
+          (progn (%warn-of-mismatch sessions)
+            nil))
       (and (null opener) (null caller))))
 
 (defun %touch-session (sessions id principal)
